@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string-array name="xposed_scope">
+        <item>com.bbk.launcher2</item>
+        <item>com.android.systemui</item>
+        <item>com.vivo.recents</item>
+        <item>com.vivo.upslide</item>
+        <item>com.android.settings</item>
+        <item>com.bbk.theme</item>
+        <item>com.bbk.lite.theme</item>
+        <item>com.vivo.smartmultiwindow</item>
+    </string-array>
+</resources>

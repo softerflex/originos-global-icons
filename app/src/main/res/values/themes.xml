@@ -1,0 +1,80 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="og_primary">#1B6EF3</color>
+    <color name="og_on_primary">#FFFFFF</color>
+    <color name="og_primary_container">#DCE2F9</color>
+    <color name="og_on_primary_container">#001A41</color>
+    <color name="og_secondary">#565E71</color>
+    <color name="og_on_secondary">#FFFFFF</color>
+    <color name="og_secondary_container">#DAE2F9</color>
+    <color name="og_on_secondary_container">#131C2B</color>
+    <color name="og_surface">#F4F6FA</color>
+    <color name="og_surface_container">#FFFFFF</color>
+    <color name="og_surface_container_high">#EFF3F9</color>
+    <color name="og_card_stroke">#E2E7F0</color>
+    <color name="og_on_surface">#161922</color>
+    <color name="og_on_surface_variant">#5B6373</color>
+    <color name="og_outline">#C4C7D0</color>
+
+    <color name="og_option_selected_bg">#EAF1FF</color>
+    <color name="og_option_selected_stroke">#1B6EF3</color>
+    <color name="og_option_unselected_bg">#F4F6FA</color>
+    <color name="og_option_unselected_stroke">#E2E7F0</color>
+    <color name="og_icon_badge_bg">#E8F0FE</color>
+
+    <color name="og_telegram_bg">#E3F2FD</color>
+    <color name="og_telegram_fg">#0277BD</color>
+    <color name="og_telegram_stroke">#B3E5FC</color>
+
+    <color name="og_step_badge_bg">#E8F0FE</color>
+    <color name="og_step_badge_fg">#1B6EF3</color>
+
+    <color name="og_status_active_bg">#E8F6EC</color>
+    <color name="og_status_active_fg">#137333</color>
+    <color name="og_status_active_stroke">#A6D9B5</color>
+
+    <color name="og_status_inactive_bg">#FFF7E0</color>
+    <color name="og_status_inactive_fg">#9A5700</color>
+    <color name="og_status_inactive_stroke">#F7D070</color>
+
+    <color name="og_badge_system_bg">#E8EEF9</color>
+    <color name="og_badge_system_fg">#2B529A</color>
+    <color name="og_badge_3p_bg">#ECEFF4</color>
+    <color name="og_badge_3p_fg">#475060</color>
+
+    <!-- Fixed Light-Pinned Preview Surface (must stay light in night mode too) -->
+    <color name="og_preview_well_bg">#F2F4F8</color>
+    <color name="og_preview_well_stroke">#DCE0E8</color>
+    <color name="og_preview_well_text">#232730</color>
+    <color name="og_preview_well_subtext">#5C6270</color>
+
+    <style name="Theme.OriginOSGlobalIcons" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="colorPrimary">@color/og_primary</item>
+        <item name="colorOnPrimary">@color/og_on_primary</item>
+        <item name="colorPrimaryContainer">@color/og_primary_container</item>
+        <item name="colorOnPrimaryContainer">@color/og_on_primary_container</item>
+        <item name="colorSecondary">@color/og_secondary</item>
+        <item name="colorOnSecondary">@color/og_on_secondary</item>
+        <item name="colorSecondaryContainer">@color/og_secondary_container</item>
+        <item name="colorOnSecondaryContainer">@color/og_on_secondary_container</item>
+        <item name="android:colorBackground">@color/og_surface</item>
+        <item name="colorSurface">@color/og_surface</item>
+        <item name="colorSurfaceContainer">@color/og_surface_container</item>
+        <item name="colorSurfaceContainerHigh">@color/og_surface_container_high</item>
+        <item name="colorOnSurface">@color/og_on_surface</item>
+        <item name="colorOnSurfaceVariant">@color/og_on_surface_variant</item>
+        <item name="colorControlNormal">@color/og_on_surface</item>
+        <item name="colorOutline">@color/og_outline</item>
+        <item name="android:statusBarColor">@color/og_surface</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:navigationBarColor">@color/og_surface</item>
+        <item name="android:windowLightNavigationBar">true</item>
+    </style>
+
+    <style name="ThemeOverlay.OriginOSGlobalIcons.Toolbar" parent="">
+        <item name="colorControlNormal">@color/og_on_surface</item>
+        <item name="colorOnSurface">@color/og_on_surface</item>
+        <item name="android:textColorPrimary">@color/og_on_surface</item>
+        <item name="android:textColorHint">@color/og_on_surface_variant</item>
+    </style>
+</resources>

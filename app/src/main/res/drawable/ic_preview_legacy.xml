@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="64dp"
+    android:height="64dp"
+    android:viewportWidth="64"
+    android:viewportHeight="64">
+    <!-- Multi-color legacy third-party app icon -->
+    <path
+        android:fillColor="#FFF8E1"
+        android:pathData="M0,0h64v64h-64z" />
+    <path
+        android:fillColor="#D84315"
+        android:pathData="M32,12L38.2,24.6L52,26.6L42,36.3L44.4,50L32,43.5L19.6,50L22,36.3L12,26.6L25.8,24.6Z" />
+    <path
+        android:fillColor="#FFB300"
+        android:pathData="M32,21L35.4,28L43,29.1L37.5,34.5L38.8,42L32,38.4L25.2,42L26.5,34.5L21,29.1L28.6,28Z" />
+</vector>

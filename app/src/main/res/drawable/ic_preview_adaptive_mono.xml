@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="64dp"
+    android:height="64dp"
+    android:viewportWidth="64"
+    android:viewportHeight="64">
+    <!-- Adaptive-style app icon with clear light background and bold foreground glyph -->
+    <path
+        android:fillColor="#E8F5E9"
+        android:pathData="M0,0h64v64h-64z" />
+    <path
+        android:fillColor="#2E7D32"
+        android:pathData="M16,18c0,-2.21 1.79,-4 4,-4h24c2.21,0 4,1.79 4,4v18c0,2.21 -1.79,4 -4,4H26l-8,8V18z" />
+    <path
+        android:fillColor="#E8F5E9"
+        android:pathData="M24,25h16v3H24zM24,31h11v3H24z" />
+</vector>

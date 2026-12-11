@@ -1,0 +1,125 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">OriginOS Global Icons</string>
+    <string name="xposed_description">Глобальный перекрас иконок и эффект LiquidGlass для OriginOS 7 с поддержкой растянутых иконок, размытия обоев и исключений.</string>
+
+    <!-- Main Header & Author -->
+    <string name="main_toolbar_title">OriginOS Global Icons</string>
+    <string name="author_telegram_handle">\@softerflex</string>
+    <string name="author_telegram_url">https://t.me/softerflex</string>
+    <string name="author_telegram_copied">Ник \@softerflex скопирован</string>
+
+    <!-- Status Banner -->
+    <string name="status_active_title">Module Active</string>
+    <string name="status_active_subtitle">LSPosed API %1$d • Настройки синхронизированы</string>
+    <string name="status_active_no_prefs_subtitle">LSPosed API %1$d • Резервный режим настроек</string>
+    <string name="status_inactive_title">Модуль не активен</string>
+    <string name="status_inactive_subtitle">Включите модуль в LSPosed и выполните Soft Reboot</string>
+    <string name="status_inactive_action_hint">Включите OriginOS Global Icons в LSPosed Manager, выберите рекомендуемые системные приложения (не включайте для GMS и банков) и выполните Soft Reboot.</string>
+
+    <!-- Tutorial Card -->
+    <string name="tutorial_card_title">Инструкция по установке</string>
+    <string name="tutorial_card_collapsed_hint">APK → Xposed → Root → Soft Reboot</string>
+    <string name="tutorial_step_1_title">Установите APK</string>
+    <string name="tutorial_step_1_desc">Установите приложение OriginOS Global Icons на устройство.</string>
+    <string name="tutorial_step_2_title">Активируйте в Xposed</string>
+    <string name="tutorial_step_2_desc">Откройте LSPosed, включите модуль и выберите рекомендуемую область применения.</string>
+    <string name="tutorial_step_3_title">Выдайте root-права</string>
+    <string name="tutorial_step_3_desc">Разрешите root-доступ в вашем root-менеджере (SukiSU / KernelSU / Magisk) для сброса кэша.</string>
+    <string name="tutorial_step_4_title">Сделайте Soft Reboot</string>
+    <string name="tutorial_step_4_desc">Выполните мягкую перезагрузку (Soft Reboot) — после этого всё гарантированно заработает.</string>
+
+    <!-- Master Toggle -->
+    <string name="master_enable_title">Включить перекрас иконок</string>
+    <string name="master_enable_subtitle">При выключении возвращается стандартный вид иконок OriginOS</string>
+
+    <!-- Modes (without "Icon Mode" header) -->
+    <string name="mode_hybrid">Обычные</string>
+    <string name="mode_full_monochrome">Обычные + системные</string>
+    <string name="mode_liquid_glass">LiquidGlass</string>
+    <string name="mode_hybrid_desc">Перекрас сторонних и растянутых иконок; системные и китайские остаются родными</string>
+    <string name="mode_full_desc">Монохром для всех иконок, включая системные, живые часы и растянутые плитки</string>
+    <string name="mode_liquid_glass_desc">Эффект жидкого стекла OriginOS 7 для всех иконок и растянутых плиток (2×1, 1×2, 2×2)</string>
+
+    <!-- Palette & LiquidGlass Tint Card -->
+    <string name="palette_card_title">Цветовая палитра</string>
+    <string name="palette_glass_card_title">Оттенок LiquidGlass</string>
+    <string name="palette_clear_glass">Прозрачный</string>
+    <string name="palette_system_default">Системный</string>
+    <string name="palette_material_you">Material You</string>
+    <string name="palette_custom">Свой цвет</string>
+    <string name="palette_background_label">Фон</string>
+    <string name="palette_foreground_label">Значок</string>
+    <string name="palette_glass_tint_label">Стекло</string>
+    <string name="palette_glass_glyph_label">Значок</string>
+    <string name="palette_glass_clear_badge">1:1 стекло</string>
+    <string name="palette_glass_tinted_badge">Цветное</string>
+    <string name="palette_contrast_format">Контраст %1$.1f:1</string>
+    <string name="palette_custom_hint">Нажмите на цвет выше, чтобы настроить фон или цвет значка.</string>
+    <string name="palette_glass_custom_hint">Нажмите на цвет выше, чтобы настроить оттенок стекла или цвет значка.</string>
+    <string name="palette_readonly_hint">Цвет подбирается автоматически из темы системы. Выберите «Свой цвет» для ручной настройки.</string>
+    <string name="palette_glass_readonly_hint">Используется матовое стекло OriginOS 7 или системный оттенок. Выберите «Свой цвет» для ручной настройки.</string>
+    <string name="palette_swap_colors">Поменять цвета</string>
+
+    <!-- Home Screen Wallpaper Blur Card -->
+    <string name="wallpaper_blur_card_title">Размытие обоев рабочего стола</string>
+    <string name="wallpaper_blur_card_subtitle">Размывает только рабочий стол в реальном времени. Экран блокировки остаётся чётким.</string>
+    <string name="wallpaper_blur_strength_label">Степень размытия</string>
+    <string name="wallpaper_blur_value_format">%1$d%%</string>
+    <string name="wallpaper_blur_hint">Двигайте ползунок для плавной настройки размытия. При выключении обои сразу станут чёткими.</string>
+
+    <!-- Exclusions Card -->
+    <string name="exclusions_card_title">Исключённые приложения</string>
+    <string name="exclusions_count_zero">Нет исключений — режим применяется ко всем приложениям</string>
+    <string name="exclusions_count_one">%1$d приложение исключено — сохраняет оригинальную иконку</string>
+    <string name="exclusions_count_few">%1$d приложения исключены — сохраняют оригинальные иконки</string>
+    <string name="exclusions_count_many">%1$d приложений исключено — сохраняют оригинальные иконки</string>
+    <plurals name="exclusions_count_plural">
+        <item quantity="one">%1$d приложение исключено — сохраняет оригинальную иконку</item>
+        <item quantity="few">%1$d приложения исключены — сохраняют оригинальные иконки</item>
+        <item quantity="many">%1$d приложений исключено — сохраняют оригинальные иконки</item>
+        <item quantity="other">%1$d приложений исключено — сохраняют оригинальные иконки</item>
+    </plurals>
+
+    <!-- Cache Refresh -->
+    <string name="cache_refresh_button">Обновить кэш иконок лаунчера</string>
+    <string name="cache_refreshing">Обновление кэша иконок…</string>
+    <string name="cache_refresh_root_success">Кэш иконок очищен, лаунчер перезапущен.</string>
+    <string name="cache_refresh_no_root">Сигнал обновления отправлен. Выдайте root-права или перезапустите лаунчер вручную, если иконки не обновились.</string>
+
+    <!-- Color Picker Dialog -->
+    <string name="color_picker_title_bg">Цвет фона</string>
+    <string name="color_picker_title_fg">Цвет значка</string>
+    <string name="color_picker_title_glass_tint">Оттенок стекла</string>
+    <string name="color_picker_title_glass_glyph">Цвет значка</string>
+    <string name="color_picker_hex_label">HEX (#RRGGBB)</string>
+    <string name="color_picker_hex_invalid">Введите 6 HEX-символов</string>
+    <string name="color_picker_mode_rgb">RGB</string>
+    <string name="color_picker_mode_hsv">HSV</string>
+    <string name="color_picker_presets_label">Быстрые цвета</string>
+    <string name="color_picker_apply">Применить</string>
+    <string name="color_picker_cancel">Отмена</string>
+    <string name="color_picker_channel_r">R</string>
+    <string name="color_picker_channel_g">G</string>
+    <string name="color_picker_channel_b">B</string>
+    <string name="color_picker_channel_h">H</string>
+    <string name="color_picker_channel_s">S</string>
+    <string name="color_picker_channel_v">V</string>
+
+    <!-- Exclusion List Activity -->
+    <string name="exclusion_list_title">Исключения</string>
+    <string name="exclusion_search_hint">Поиск по названию или пакету…</string>
+    <string name="exclusion_menu_search">Поиск</string>
+    <string name="exclusion_menu_clear_all">Сбросить все исключения</string>
+    <string name="exclusion_filter_all">Все</string>
+    <string name="exclusion_filter_user">Скачанные</string>
+    <string name="exclusion_filter_excluded">Исключённые</string>
+    <string name="exclusion_badge_system">Сист.</string>
+    <string name="exclusion_badge_third_party">Сторон.</string>
+    <string name="exclusion_empty_state">Подходящие приложения не найдены</string>
+    <string name="exclusion_clear_confirm_title">Сбросить все исключения?</string>
+    <string name="exclusion_clear_confirm_message">Все исключённые приложения (%1$d) снова будут перекрашиваться по активному режиму.</string>
+    <string name="exclusion_clear_confirm_action">Сбросить</string>
+    <string name="exclusion_cleared_snackbar">Все исключения сброшены</string>
+    <string name="exclusion_none_to_clear">Список исключений уже пуст</string>
+</resources>

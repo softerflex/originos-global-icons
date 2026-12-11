@@ -1,0 +1,31 @@
+# Secrets & local environment
+.env
+.env.*
+*.pem
+*.key
+secrets.*
+/local.properties
+keystore/
+*.jks
+*.keystore
+
+# Build outputs & caches
+.gradle/
+.kotlin/
+build/
+/build/
+/app/build/
+dist/
+node_modules/
+__pycache__/
+.venv/
+
+# Android / IDE / OS artifacts
+*.iml
+/.idea/
+/captures/
+*.apk
+*.ap_
+*.aab
+.DS_Store
+Thumbs.db
