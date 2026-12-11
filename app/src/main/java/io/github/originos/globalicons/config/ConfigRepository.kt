@@ -54,6 +54,7 @@ object ConfigRepository {
             .putStringSet(PrefsKeys.KEY_EXCLUDED_PACKAGES, HashSet(persisted.excludedPackages))
             .putBoolean(PrefsKeys.KEY_HOME_WALLPAPER_BLUR_ENABLED, persisted.homeWallpaperBlurEnabled)
             .putInt(PrefsKeys.KEY_HOME_WALLPAPER_BLUR_INTENSITY, persisted.homeWallpaperBlurIntensity)
+            .putLong(PrefsKeys.KEY_REFRESH_NONCE, persisted.refreshNonce)
             .putLong(PrefsKeys.KEY_CONFIG_VERSION, persisted.configVersion)
             .commit()
 
@@ -137,6 +138,41 @@ object ConfigRepository {
             sendWallpaperBlurBroadcast(context, enabled, clamped)
         }
         return saved
+    }
+
+    fun bumpRefreshNonce(context: Context): ModuleConfig {
+        val current = load(context)
+        return save(context, current.copy(refreshNonce = current.refreshNonce + 1L))
+    }
+
+    /**
+     * Migrates settings saved under MODE_PRIVATE before LSPosed activation into the
+     * Xposed MODE_WORLD_READABLE preferences file as soon as world-readable prefs become active.
+     */
+    @Suppress("DEPRECATION")
+    @SuppressLint("WorldReadableFiles")
+    fun ensureWorldReadableSynced(context: Context): Boolean {
+        val appContext = context.applicationContext ?: context
+        if (!isWorldReadableAvailable(appContext)) return false
+        return try {
+            val wrPrefs = appContext.getSharedPreferences(PrefsKeys.PREFS_NAME, Context.MODE_WORLD_READABLE)
+            if (wrPrefs.contains(PrefsKeys.KEY_CONFIG_VERSION)) {
+                return true
+            }
+            val privatePrefs = appContext.getSharedPreferences(PrefsKeys.PREFS_NAME, Context.MODE_PRIVATE)
+            val initialConfig = if (privatePrefs.contains(PrefsKeys.KEY_CONFIG_VERSION) ||
+                privatePrefs.contains(PrefsKeys.KEY_ICON_MODE) ||
+                privatePrefs.contains(PrefsKeys.KEY_ENABLED)
+            ) {
+                ModuleConfig.fromPreferences(privatePrefs)
+            } else {
+                ModuleConfig.DEFAULT
+            }
+            save(appContext, initialConfig, notifyChanged = true)
+            true
+        } catch (_: Throwable) {
+            false
+        }
     }
 
     fun sendWallpaperBlurBroadcast(context: Context, enabled: Boolean, intensity: Int) {

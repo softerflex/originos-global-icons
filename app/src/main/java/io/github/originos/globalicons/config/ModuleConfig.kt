@@ -12,6 +12,7 @@ data class ModuleConfig(
     val excludedPackages: Set<String> = emptySet(),
     val homeWallpaperBlurEnabled: Boolean = PrefsKeys.DEFAULT_WALLPAPER_BLUR_ENABLED,
     val homeWallpaperBlurIntensity: Int = PrefsKeys.DEFAULT_WALLPAPER_BLUR_INTENSITY,
+    val refreshNonce: Long = 0L,
     val configVersion: Long = 1L
 ) {
     fun normalized(): ModuleConfig = copy(
@@ -23,6 +24,7 @@ data class ModuleConfig(
             .filter { it.isNotEmpty() }
             .toSet(),
         homeWallpaperBlurIntensity = homeWallpaperBlurIntensity.coerceIn(0, 100),
+        refreshNonce = if (refreshNonce < 0L) 0L else refreshNonce,
         configVersion = if (configVersion < 1L) 1L else configVersion
     )
 
@@ -74,6 +76,7 @@ data class ModuleConfig(
                 PrefsKeys.KEY_HOME_WALLPAPER_BLUR_INTENSITY,
                 DEFAULT.homeWallpaperBlurIntensity
             ).coerceIn(0, 100)
+            val refreshNonce = prefs.getLong(PrefsKeys.KEY_REFRESH_NONCE, DEFAULT.refreshNonce)
             val version = prefs.getLong(PrefsKeys.KEY_CONFIG_VERSION, DEFAULT.configVersion)
             return ModuleConfig(
                 enabled = enabled,
@@ -85,6 +88,7 @@ data class ModuleConfig(
                 excludedPackages = excluded,
                 homeWallpaperBlurEnabled = blurEnabled,
                 homeWallpaperBlurIntensity = blurIntensity,
+                refreshNonce = if (refreshNonce < 0L) 0L else refreshNonce,
                 configVersion = if (version < 1L) 1L else version
             )
         }

@@ -22,10 +22,6 @@ import android.view.Surface
 import android.view.View
 import android.view.ViewGroup
 import android.widget.TextView
-import kotlin.math.abs
-import kotlin.math.ceil
-import kotlin.math.min
-import kotlin.math.roundToInt
 import de.robv.android.xposed.XC_MethodHook
 import de.robv.android.xposed.XposedBridge
 import de.robv.android.xposed.XposedHelpers
@@ -35,18 +31,24 @@ import io.github.originos.globalicons.config.ModuleConfig
 import io.github.originos.globalicons.render.LiquidGlassColors
 import io.github.originos.globalicons.render.LiquidGlassMath
 import io.github.originos.globalicons.render.PaletteResolver
+import io.github.originos.globalicons.xposed.LauncherSymbolResolver.LauncherSymbols
 import java.lang.ref.WeakReference
-import java.lang.reflect.Constructor
 import java.lang.reflect.Field
 import java.lang.reflect.Method
+import java.lang.reflect.Modifier
 import java.util.Collections
 import java.util.WeakHashMap
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.abs
+import kotlin.math.ceil
+import kotlin.math.min
+import kotlin.math.roundToInt
 
 /**
- * Applies OriginOS 7's native GPU hardware Liquid Glass (`com.spacesystem.materialsdk.Material`)
- * directly onto live Launcher icon views (`ItemIcon`, `AppIcon`, `MorphItemIcon`, `SquareIcon`),
- * reproducing the exact 1:1 real-time backdrop blur, optical edge refraction, G2 superellipse
- * geometry, and specular inner rim highlight used by OriginOS 7's system folders and dock.
+ * Applies OriginOS 7's native GPU hardware Liquid Glass directly onto live Launcher icon views
+ * (`ItemIcon`, `AppIcon`, `MorphItemIcon`, `SquareIcon`, `OriginFolderClickIcon`,
+ * `ContainerForPreviewInFolder`, `OriginFolderCustomItemIcon`) using unobfuscated `android.view.View`
+ * Material APIs and dynamic DEX-resolved Launcher hooks for universal OriginOS 7 compatibility.
  */
 object LiquidGlassViewHooks {
     private const val TAG = "OGIcons"
@@ -67,14 +69,9 @@ object LiquidGlassViewHooks {
         Collections.synchronizedMap(WeakHashMap())
     private val pendingSyncSet: MutableSet<View> =
         Collections.synchronizedSet(Collections.newSetFromMap(WeakHashMap()))
-    // Mini-preview MorphItemIcons whose individual Liquid Glass tiles are intentionally cleared
-    // during folder close/open animations. Prevents VivoBlurRender.clearBackdropBlurEffect()'s
-    // internal view.requestLayout() -> View.layout() from re-applying Liquid Glass 8ms later!
     private val suppressedMiniAnimViews: MutableSet<View> =
         Collections.synchronizedSet(Collections.newSetFromMap(WeakHashMap()))
 
-    // Cached live GPU PixelCopy snapshots (keyed by ItemIcon / OriginFolderClickIcon / OriginFolderIcon)
-    // composited into SurfaceFlinger's IconWindow so Liquid Glass frames animate smoothly on app open/close.
     private data class CachedGlassSnapshot(
         val bitmap: Bitmap,
         val configSignature: String,
@@ -92,8 +89,6 @@ object LiquidGlassViewHooks {
     private val glassSnapshotCache: MutableMap<View, CachedGlassSnapshot> =
         Collections.synchronizedMap(WeakHashMap())
 
-    // Icons currently hidden as full Views via VivoAsyncAnimBoost.setViewAlpha (ItemIcon.J7 -> e.i.e)
-    // so neither stale glyph nor frozen Liquid Glass frame stays behind while IconWindow animates.
     private val viewAlphaHiddenIcons: MutableSet<View> =
         Collections.synchronizedSet(Collections.newSetFromMap(WeakHashMap()))
 
@@ -115,93 +110,78 @@ object LiquidGlassViewHooks {
     @Volatile
     private var activeOriginFolderMainRef: WeakReference<View>? = null
 
+    @Volatile
+    private var symbolsRef: LauncherSymbols? = null
+
     private val reflectionLock = Any()
+
     @Volatile
-    private var sdkResolved = false
+    private var viewApiResolved = false
+
     @Volatile
-    private var sdkAvailable = false
+    private var hardwareGlassSupported = false
+
     @Volatile
     private var canonical1x1SizePx = 0
+
     @Volatile
     private var canonical1x1TopPx = -1f
 
-    // OriginOS 7 MaterialSDK reflection handles
-    private var materialTMethod: Method? = null
-    private var materialSMethod: Method? = null
-    private var materialCallbackObj: Any? = null
-    private var builderA0Method: Method? = null // setMaterial(style, contentType)
-    private var builderIMethod: Method? = null  // enableMaterialG2Style(boolean)
-    private var builderH0Method: Method? = null // setMaterialFPS(int)
-    private var builderFMethod: Method? = null  // chooseMaterialBlurIteration(int)
-    private var builderWMethod: Method? = null  // setGlassEffectCustomized(intensity, range)
-    private var builderYMethod: Method? = null  // setGlassEffectInnerStrokeLight(color, alpha, rot, lL, lR, w, sat)
-    private var builderE0Method: Method? = null // setMaterialCustomized(BlurMaskParams)
-    private var builderC0Method: Method? = null // setMaterialCornerRadius(float)
-    private var builderJ0Method: Method? = null // setMaterialGroupID(int)
-    private var builderB0Method: Method? = null // setMaterialAlpha(float)
-    private var builderI0Method: Method? = null // setMaterialForceUpdateBg(boolean)
-    private var builderG0Method: Method? = null // setMaterialDrawOnHwUnderlay(boolean)
-    private var builderL0Method: Method? = null // setMaterialRegion(RectF)
-    private var builderM0Method: Method? = null // setMaterialRegion(RectF, float)
-    private var builderVMethod: Method? = null  // setBlurDynamicColorParams(int)
-    private var builderDMethod: Method? = null  // apply()
+    @Volatile
+    private var folderAnimTagId = 0
 
-    private var blurMaskBuilderCtor: Constructor<*>? = null // com.spacesystem.materialsdk.a$a(sat, radius)
-    private var blurMaskBuilderGMethod: Method? = null      // addLayer(ok.f0)
-    private var blurMaskBuilderIMethod: Method? = null      // setFinal(opacity, fusion)
-    private var blurMaskBuilderHMethod: Method? = null      // build()
-    private var maskLayerCtor: Constructor<*>? = null       // ok.f0(rgb, opacity, fusion)
+    @Volatile
+    private var folderAnimTagResolved = false
 
-    private var clearMaterialMethod: Method? = null         // bn.l.h(View)
-    private var materialClearAndRemoveMethod: Method? = null // Material.l(View)
-    private var viewClearMaterialMethod: Method? = null     // View.clearMaterial()
-    private var setMaterialAlphaMethod: Method? = null      // View.setMaterialAlpha(float)
-    private var setBatchTypeMethod: Method? = null          // View.setLiquidGlassBatchType(int)
-    private var deformMgrB0Method: Method? = null           // x3.b.b0()
-    private var deformMgrCMethod: Method? = null            // x3.b.c(spanX, spanY)
+    // Direct unobfuscated android.view.View Material / Liquid Glass APIs
+    private var viewSetMaterialMethod: Method? = null
+    private var viewEnableG2StyleMethod: Method? = null
+    private var viewSetMaterialFps1Method: Method? = null
+    private var viewSetMaterialFps2Method: Method? = null
+    private var viewChooseBlurIterMethod: Method? = null
+    private var viewSetGlassEffectMethod: Method? = null
+    private var viewSetInnerStroke7Method: Method? = null
+    private var viewSetInnerStroke6Method: Method? = null
+    private var viewSetMaterialCustomized13Method: Method? = null
+    private var viewSetMaterialCustomized10Method: Method? = null
+    private var viewSetCornerRadiusMethod: Method? = null
+    private var viewSetGroupIdMethod: Method? = null
+    private var viewSetMaterialAlphaMethod: Method? = null
+    private var viewSetForceUpdateBgMethod: Method? = null
+    private var viewSetDrawOnHwUnderlayMethod: Method? = null
+    private var viewSetRegionRadiusMethod: Method? = null
+    private var viewSetRegionMethod: Method? = null
+    private var viewSetBlurDynColorMethod: Method? = null
+    private var viewSetBatchTypeMethod: Method? = null
+    private var viewClearMaterialMethod: Method? = null
 
+    // Direct unobfuscated android.view.VivoAsyncAnimBoost handles
+    private var animBoostResolved = false
+    private var animBoostGetInstanceMethod: Method? = null
+    private var animBoostGetLooperMethod: Method? = null
+    private var animBoostSetViewAlphaMethod: Method? = null
+
+    // Unobfuscated / resolved Launcher View reflection handles
     private var itemIconGetInfoMethod: Method? = null
     private var itemIconGetCellAndSpanMethod: Method? = null
-    private var cellSpanCField: Field? = null
-    private var cellSpanDField: Field? = null
+    private var cellSpanFallbackXField: Field? = null
+    private var cellSpanFallbackYField: Field? = null
     private var folderClickGetIconTypeMethod: Method? = null
     private var folderClickGetTransparentSizeMethod: Method? = null
     private var squareIconCornerRadiusField: Field? = null
     private var previewContainerGetBgMethod: Method? = null
     private var customItemGetStartAlphaMethod: Method? = null
     private var customItemGetEndAlphaMethod: Method? = null
-    private var n1bBigViewsField: Field? = null
-    private var n1bSmallViewsField: Field? = null
-    private var n1bExtraViewsField: Field? = null
-    private var n1bExtraSmallViewsField: Field? = null
-    private var n1bSmallBgListField: Field? = null
-    private var n1bIsOpenField: Field? = null
-    private var n1bManagerField: Field? = null
-    private var n1cViewsField: Field? = null
-    private var n1cIsOpenField: Field? = null
-    private var n1cManagerField: Field? = null
-    private var n1eViewsField: Field? = null
-    private var n1eAlphaTypeField: Field? = null
-    private var c0LayersField: Field? = null
-    private var c0IsReverseField: Field? = null
-    private var c0D0Field: Field? = null
-    private var d0BaseScaleField: Field? = null
-    private var c0LayerBigViewsField: Field? = null
-    private var c0LayerExtraViewsField: Field? = null
-    private var c0LayerSmallBgField: Field? = null
-    private var c0LayerGViewsField: Field? = null
-    private var c0LayerHViewsField: Field? = null
-    private var c0AnimDataClosedScaleField: Field? = null
+    private var originFolderGetContainerMethod: Method? = null
+    private var appTransIsRunningMethod: Method? = null
+    private var viewRootImplClass: Class<*>? = null
+    private var viewRootSurfaceField: Field? = null
 
-    private var originFolderGetContainerMethod: Method? = null  // OriginFolderIcon.getContainerForIconInFolder()
-    private var f4dGetAppTransMethod: Method? = null            // f4.d.O()
-    private var appTransGetExecutorMethod: Method? = null       // apptransition.y.r0()
-    private var appTransIsRunningMethod: Method? = null         // apptransition.y.isAppOpenOrCloseAnimationRunning()
-    private var eiSetViewAlphaMethod: Method? = null            // e.i.e(View, float)
-    private var viewRootImplClass: Class<*>? = null             // android.view.ViewRootImpl
-    private var viewRootSurfaceField: Field? = null             // ViewRootImpl.mSurface
+    // Structural per-class field caches for R8-obfuscated folder animation helpers
+    private val listFieldsCache = ConcurrentHashMap<Class<*>, List<Field>>()
+    private val c0LayersFieldCache = ConcurrentHashMap<Class<*>, Field?>()
+    private val c0D0FieldCache = ConcurrentHashMap<Class<*>, Field?>()
 
-    private const val N1_ANIM_TAG_ID = 0x7f0a064e
     private const val TOUCH_CAPTURE_FRESH_MS = 600L
 
     private val idleCaptureRunnable = Runnable {
@@ -223,10 +203,17 @@ object LiquidGlassViewHooks {
     @Volatile
     private var folderAnimGeneration: Long = 0L
 
-    fun install(lpparam: XC_LoadPackage.LoadPackageParam) {
+    fun isHardwareLiquidGlassSupported(): Boolean {
+        resolveViewMaterialReflection()
+        return hardwareGlassSupported
+    }
+
+    fun install(lpparam: XC_LoadPackage.LoadPackageParam, symbols: LauncherSymbols? = null) {
         if (lpparam.packageName != LAUNCHER_PACKAGE) return
         val cl = lpparam.classLoader
-        resolveSdkReflection(cl)
+        symbolsRef = symbols
+        resolveViewMaterialReflection()
+        resolveLauncherViewReflection(cl, symbols)
 
         val itemIconClass = XposedHelpers.findClassIfExists(
             "com.bbk.launcher2.icon.ItemIcon",
@@ -237,41 +224,74 @@ object LiquidGlassViewHooks {
             return
         }
 
-        // Hook lifecycle + layout + drawable setters on ItemIcon (covers AppIcon, MorphItemIcon, SquareIcon, ShortcutIcon)
-        hookMethodSafe(itemIconClass, "onAttachedToWindow") {
+        val previewContainerClass = XposedHelpers.findClassIfExists(
+            "com.bbk.launcher2.folder.ContainerForPreviewInFolder",
+            cl
+        )
+        val customItemIconClass = XposedHelpers.findClassIfExists(
+            "com.bbk.launcher2.folder.OriginFolderCustomItemIcon",
+            cl
+        )
+
+        // Hook View attach/detach/layout once at android.view.View level (avoids subclass
+        // NoSuchMethodError warnings and catches all icon/folder subclasses uniformly).
+        hookMethodSafe(View::class.java, "onAttachedToWindow") {
             object : XC_MethodHook() {
                 override fun afterHookedMethod(param: MethodHookParam) {
                     val view = param.thisObject as? View ?: return
+                    if (!isTrackedGlassCandidate(view, itemIconClass, previewContainerClass, customItemIconClass)) {
+                        return
+                    }
                     scheduleViewSync(view, cl)
                 }
             }
         }
 
-        hookMethodSafe(itemIconClass, "onDetachedFromWindow") {
+        hookMethodSafe(View::class.java, "onDetachedFromWindow") {
             object : XC_MethodHook() {
                 override fun beforeHookedMethod(param: MethodHookParam) {
                     val view = param.thisObject as? View ?: return
+                    if (!isTrackedGlassCandidate(view, itemIconClass, previewContainerClass, customItemIconClass)) {
+                        return
+                    }
                     lastMiniGlassAlpha.remove(view)
                     suppressedMiniAnimViews.remove(view)
                     viewAlphaHiddenIcons.remove(view)
                     glassSnapshotCache.remove(view)
-                    clearGlassFromView(view, cl)
+                    clearGlassFromView(view)
                     trackedViews.remove(view)
                 }
             }
         }
 
         hookMethodSafe(
-            itemIconClass,
-            "J7",
+            View::class.java,
+            "layout",
             Int::class.javaPrimitiveType!!,
-            Boolean::class.javaPrimitiveType!!
+            Int::class.javaPrimitiveType!!,
+            Int::class.javaPrimitiveType!!,
+            Int::class.javaPrimitiveType!!
         ) {
             object : XC_MethodHook() {
                 override fun afterHookedMethod(param: MethodHookParam) {
                     val view = param.thisObject as? View ?: return
-                    val alpha = (param.args[0] as? Int) ?: return
-                    handleItemIconDrawableAlphaChange(view, alpha)
+                    if (!isTrackedGlassCandidate(view, itemIconClass, previewContainerClass, customItemIconClass)) {
+                        return
+                    }
+                    scheduleViewSync(view, cl)
+                }
+            }
+        }
+
+        // Dynamic ItemIcon drawable alpha change (app open/close async alpha sync)
+        symbols?.itemIconDrawableAlphaMethod?.let { alphaMethod ->
+            hookResolvedMethodSafe(alphaMethod, "ItemIcon.setDrawableAlpha") {
+                object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        val view = param.thisObject as? View ?: return
+                        val alpha = (param.args.getOrNull(0) as? Int) ?: return
+                        handleItemIconDrawableAlphaChange(view, alpha)
+                    }
                 }
             }
         }
@@ -304,7 +324,7 @@ object LiquidGlassViewHooks {
             }
         }
 
-        hookMethodSafe(itemIconClass, "setCompoundDrawablesFromCache", Drawable::class.java) {
+        hookAllMethodsSafe(itemIconClass, "setCompoundDrawablesFromCache") {
             object : XC_MethodHook() {
                 override fun afterHookedMethod(param: MethodHookParam) {
                     val view = param.thisObject as? View ?: return
@@ -322,61 +342,8 @@ object LiquidGlassViewHooks {
             }
         }
 
-        val previewContainerClass = XposedHelpers.findClassIfExists(
-            "com.bbk.launcher2.folder.ContainerForPreviewInFolder",
-            cl
-        )
-        val customItemIconClass = XposedHelpers.findClassIfExists(
-            "com.bbk.launcher2.folder.OriginFolderCustomItemIcon",
-            cl
-        )
-
-        // Hook View.layout on ItemIcon / ContainerForPreviewInFolder / OriginFolderCustomItemIcon
-        // to catch bounds & morph resize updates
-        try {
-            XposedHelpers.findAndHookMethod(
-                View::class.java,
-                "layout",
-                Int::class.javaPrimitiveType!!,
-                Int::class.javaPrimitiveType!!,
-                Int::class.javaPrimitiveType!!,
-                Int::class.javaPrimitiveType!!,
-                object : XC_MethodHook() {
-                    override fun afterHookedMethod(param: MethodHookParam) {
-                        val view = param.thisObject as? View ?: return
-                        if (!itemIconClass.isInstance(view) &&
-                            (previewContainerClass == null || !previewContainerClass.isInstance(view)) &&
-                            (customItemIconClass == null || !customItemIconClass.isInstance(view))
-                        ) {
-                            return
-                        }
-                        scheduleViewSync(view, cl)
-                    }
-                }
-            )
-        } catch (t: Throwable) {
-            XposedBridge.log("$TAG: hook View.layout for LiquidGlassViewHooks failed: ${t.message}")
-        }
-
         if (previewContainerClass != null) {
-            hookMethodSafe(previewContainerClass, "onAttachedToWindow") {
-                object : XC_MethodHook() {
-                    override fun afterHookedMethod(param: MethodHookParam) {
-                        val view = param.thisObject as? View ?: return
-                        scheduleViewSync(view, cl)
-                    }
-                }
-            }
-            hookMethodSafe(previewContainerClass, "onDetachedFromWindow") {
-                object : XC_MethodHook() {
-                    override fun beforeHookedMethod(param: MethodHookParam) {
-                        val view = param.thisObject as? View ?: return
-                        clearGlassFromView(view, cl)
-                        trackedViews.remove(view)
-                    }
-                }
-            }
-            hookMethodSafe(previewContainerClass, "setBackgroundPreviewDrawable", Drawable::class.java) {
+            hookAllMethodsSafe(previewContainerClass, "setBackgroundPreviewDrawable") {
                 object : XC_MethodHook() {
                     override fun afterHookedMethod(param: MethodHookParam) {
                         val view = param.thisObject as? View ?: return
@@ -391,7 +358,7 @@ object LiquidGlassViewHooks {
             cl
         )
         if (morphIconClass != null) {
-            hookMethodSafe(morphIconClass, "setCompoundDrawablesFromCache", Drawable::class.java) {
+            hookAllMethodsSafe(morphIconClass, "setCompoundDrawablesFromCache") {
                 object : XC_MethodHook() {
                     override fun afterHookedMethod(param: MethodHookParam) {
                         val view = param.thisObject as? View ?: return
@@ -399,74 +366,51 @@ object LiquidGlassViewHooks {
                     }
                 }
             }
-            hookMethodSafe(
-                morphIconClass,
-                "C7",
-                Drawable::class.java,
-                Int::class.javaPrimitiveType!!
-            ) {
-                object : XC_MethodHook() {
-                    override fun afterHookedMethod(param: MethodHookParam) {
-                        val view = param.thisObject as? View ?: return
-                        scheduleViewSync(view, cl)
+            val morphDrawHook = object : XC_MethodHook() {
+                override fun afterHookedMethod(param: MethodHookParam) {
+                    val view = param.thisObject as? View ?: return
+                    scheduleViewSync(view, cl)
+                }
+            }
+            val resolvedMorphDraw = symbols?.morphIconDrawableMethod
+            if (resolvedMorphDraw != null) {
+                hookResolvedMethodSafe(resolvedMorphDraw, "MorphItemIcon.drawMethod") { morphDrawHook }
+            } else {
+                for (m in morphIconClass.declaredMethods) {
+                    if (!Modifier.isStatic(m.modifiers) &&
+                        m.returnType == Void.TYPE &&
+                        m.parameterCount == 2 &&
+                        m.parameterTypes[0] == Drawable::class.java &&
+                        m.parameterTypes[1] == Int::class.javaPrimitiveType
+                    ) {
+                        hookResolvedMethodSafe(m, "MorphItemIcon.${m.name}") { morphDrawHook }
                     }
                 }
             }
         }
 
-        // Hook OriginFolderClickIcon explicitly: it overrides onAttachedToWindow() calling View.onAttachedToWindow()
-        // directly (bypassing ItemIcon.onAttachedToWindow()) and updates drawables via Ya / i8 / onFolderStateChange.
+        // Hook OriginFolderClickIcon drawable/state updaters generically by signature
         val folderClickIconClass = XposedHelpers.findClassIfExists(
             "com.bbk.launcher2.folder.OriginFolderClickIcon",
             cl
         )
         if (folderClickIconClass != null) {
-            hookMethodSafe(folderClickIconClass, "onAttachedToWindow") {
-                object : XC_MethodHook() {
-                    override fun afterHookedMethod(param: MethodHookParam) {
-                        val view = param.thisObject as? View ?: return
-                        scheduleViewSync(view, cl)
-                    }
+            val resyncHook = object : XC_MethodHook() {
+                override fun afterHookedMethod(param: MethodHookParam) {
+                    val view = param.thisObject as? View ?: return
+                    scheduleViewSync(view, cl)
                 }
             }
-            hookMethodSafe(folderClickIconClass, "onDetachedFromWindow") {
-                object : XC_MethodHook() {
-                    override fun beforeHookedMethod(param: MethodHookParam) {
-                        val view = param.thisObject as? View ?: return
-                        viewAlphaHiddenIcons.remove(view)
-                        glassSnapshotCache.remove(view)
-                        clearGlassFromView(view, cl)
-                        trackedViews.remove(view)
-                    }
+            for (m in folderClickIconClass.declaredMethods) {
+                if (Modifier.isStatic(m.modifiers) || m.returnType != Void.TYPE) continue
+                val p = m.parameterTypes
+                val isSingleDrawable = p.size == 1 && p[0] == Drawable::class.java
+                val isDrawableWithInfo = p.size == 2 && p[0] == Drawable::class.java && !p[1].isPrimitive
+                if (isSingleDrawable || isDrawableWithInfo) {
+                    hookResolvedMethodSafe(m, "OriginFolderClickIcon.${m.name}") { resyncHook }
                 }
             }
-            hookMethodSafe(folderClickIconClass, "Ya", Drawable::class.java) {
-                object : XC_MethodHook() {
-                    override fun afterHookedMethod(param: MethodHookParam) {
-                        val view = param.thisObject as? View ?: return
-                        scheduleViewSync(view, cl)
-                    }
-                }
-            }
-            val itemInfoClass = XposedHelpers.findClassIfExists(
-                "com.bbk.launcher2.launcherCommon.mode.e",
-                cl
-            )
-            if (itemInfoClass != null) {
-                hookMethodSafe(folderClickIconClass, "i8", Drawable::class.java, itemInfoClass) {
-                    object : XC_MethodHook() {
-                        override fun afterHookedMethod(param: MethodHookParam) {
-                            val view = param.thisObject as? View ?: return
-                            scheduleViewSync(view, cl)
-                        }
-                    }
-                }
-            }
-            hookMethodSafe(
-                folderClickIconClass,
-                "onFolderStateChange",
-                Int::class.javaPrimitiveType!!
-            ) {
+            hookAllMethodsSafe(folderClickIconClass, "onFolderStateChange") {
                 object : XC_MethodHook() {
                     override fun afterHookedMethod(param: MethodHookParam) {
                         val view = param.thisObject as? View ?: return
@@ -476,14 +420,12 @@ object LiquidGlassViewHooks {
             }
         }
 
-        // Prevent VivoLauncherFloatingIconView from cropping into transparent Liquid Glass glyphs
-        // during app-close return animations (secondary defense alongside 0x01000000 squircle anchor).
         val floatingIconClass = XposedHelpers.findClassIfExists(
             "com.android.quickstep.VivoLauncherFloatingIconView",
             cl
         )
         if (floatingIconClass != null) {
-            hookMethodSafe(floatingIconClass, "getMaskIconScale", Bitmap::class.java) {
+            hookAllMethodsSafe(floatingIconClass, "getMaskIconScale") {
                 object : XC_MethodHook() {
                     override fun afterHookedMethod(param: MethodHookParam) {
                         val ctx = (param.thisObject as? View)?.context
@@ -500,32 +442,21 @@ object LiquidGlassViewHooks {
             }
         }
 
-        // Prevent OriginOS app-transition IconControllerUtils.getRealAlphaOffsetPadding (c1.d.u)
-        // from skipping our 0x01000000 invisible squircle anchor (it defaults to alpha > 150/210),
-        // which otherwise shrinks the closing floating icon into the glyph and chops off its corners!
-        val iconCtrlUtilsClass = XposedHelpers.findClassIfExists("c1.d", cl)
-        val iconCtrlDirClass = XposedHelpers.findClassIfExists("c1.d\$a", cl)
-        if (iconCtrlUtilsClass != null && iconCtrlDirClass != null) {
-            hookMethodSafe(
-                iconCtrlUtilsClass,
-                "u",
-                Bitmap::class.java,
-                Int::class.javaPrimitiveType!!,
-                Int::class.javaPrimitiveType!!,
-                iconCtrlDirClass,
-                Int::class.javaPrimitiveType!!
-            ) {
+        // Prevent IconControllerUtils from skipping our 0x01000000 squircle alpha anchor
+        symbols?.iconCtrlPaddingMethod?.let { paddingMethod ->
+            hookResolvedMethodSafe(paddingMethod, "IconControllerUtils.padding") {
                 object : XC_MethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
                         val ctx = AndroidAppHelper.currentApplication() ?: return
                         val config = ConfigReader.getSnapshot(ctx)
                         if (!config.enabled || config.mode != IconMode.LIQUID_GLASS) return
-                        val bmp = param.args[0] as? Bitmap ?: return
+                        val bmp = param.args.getOrNull(0) as? Bitmap ?: return
                         if (bmp.isRecycled) return
                         if (bmp.width <= 600 && bmp.height <= 600) {
-                            val threshold = param.args[4] as? Int ?: return
+                            val thresholdIdx = param.args.lastIndex
+                            val threshold = (param.args.getOrNull(thresholdIdx) as? Int) ?: return
                             if (threshold > 0) {
-                                param.args[4] = 0
+                                param.args[thresholdIdx] = 0
                             }
                         }
                     }
@@ -533,22 +464,9 @@ object LiquidGlassViewHooks {
             }
         }
 
-        // Suppress the milky-gray preview squares created by f4.i.l0 (static ContainerForPreviewInFolder)
-        // and f4.i.o0 / f4.i.n0 (animated OriginFolderCustomItemIcon p0 during folder open/close)
-        // while in Liquid Glass mode, since real native GPU Liquid Glass replaces both seamlessly.
-        val folderPreviewBgClass = XposedHelpers.findClassIfExists("f4.i", cl)
-        val cellSpanParamClass = XposedHelpers.findClassIfExists("f4.z", cl)
-        if (folderPreviewBgClass != null && cellSpanParamClass != null) {
-            hookMethodSafe(
-                folderPreviewBgClass,
-                "l0",
-                cellSpanParamClass,
-                Int::class.javaPrimitiveType!!,
-                Int::class.javaPrimitiveType!!,
-                Int::class.javaPrimitiveType!!,
-                Int::class.javaPrimitiveType!!,
-                Boolean::class.javaPrimitiveType!!
-            ) {
+        // Suppress milky-gray preview tiles in FolderIconUtilities (both static and animated preview BGs)
+        symbols?.folderStaticPreviewBgMethod?.let { staticBgMethod ->
+            hookResolvedMethodSafe(staticBgMethod, "FolderIconUtilities.staticPreviewBg") {
                 object : XC_MethodHook() {
                     override fun afterHookedMethod(param: MethodHookParam) {
                         val ctx = AndroidAppHelper.currentApplication() ?: return
@@ -565,52 +483,30 @@ object LiquidGlassViewHooks {
                 }
             }
         }
-        if (folderPreviewBgClass != null) {
-            val animPreviewBgHook = object : XC_MethodHook() {
-                override fun afterHookedMethod(param: MethodHookParam) {
-                    val ctx = AndroidAppHelper.currentApplication() ?: return
-                    val config = ConfigReader.getSnapshot(ctx)
-                    if (!config.enabled || config.mode != IconMode.LIQUID_GLASS) return
-                    val bmp = param.result as? Bitmap ?: return
-                    if (bmp.isRecycled || bmp.width <= 0 || bmp.height <= 0) return
-                    measureOpaqueBoundsNormalized(bmp)?.let { norm ->
-                        lastAnimPreviewRectNorm = norm
-                    }
-                    param.result = Bitmap.createBitmap(
-                        bmp.width,
-                        bmp.height,
-                        Bitmap.Config.ARGB_8888
-                    )
+        val animPreviewBgHook = object : XC_MethodHook() {
+            override fun afterHookedMethod(param: MethodHookParam) {
+                val ctx = AndroidAppHelper.currentApplication() ?: return
+                val config = ConfigReader.getSnapshot(ctx)
+                if (!config.enabled || config.mode != IconMode.LIQUID_GLASS) return
+                val bmp = param.result as? Bitmap ?: return
+                if (bmp.isRecycled || bmp.width <= 0 || bmp.height <= 0) return
+                measureOpaqueBoundsNormalized(bmp)?.let { norm ->
+                    lastAnimPreviewRectNorm = norm
                 }
+                param.result = Bitmap.createBitmap(
+                    bmp.width,
+                    bmp.height,
+                    Bitmap.Config.ARGB_8888
+                )
             }
-            hookMethodSafe(
-                folderPreviewBgClass,
-                "o0",
-                Int::class.javaPrimitiveType!!,
-                Int::class.javaPrimitiveType!!,
-                Boolean::class.javaPrimitiveType!!,
-                Int::class.javaPrimitiveType!!
-            ) { animPreviewBgHook }
-            hookMethodSafe(
-                folderPreviewBgClass,
-                "n0",
-                Int::class.javaPrimitiveType!!,
-                Int::class.javaPrimitiveType!!,
-                Int::class.javaPrimitiveType!!,
-                Boolean::class.javaPrimitiveType!!,
-                Int::class.javaPrimitiveType!!
-            ) { animPreviewBgHook }
+        }
+        symbols?.folderAnimPreviewBgMethods.orEmpty().forEach { m ->
+            hookResolvedMethodSafe(m, "FolderIconUtilities.${m.name}") { animPreviewBgHook }
         }
 
-        // Hook OriginOS 7's real physics-based OriginFolderAnimManager (a3.n1):
-        // - a3.n1$b.run() (Runnable interface): starts layer open/close animation with exact icon & smallBgView lists.
-        // - a3.n1$c.d(dg.c, float, float) (dg.c$d interface): fires every frame for scale/translation of folder icons
-        //   (distinguishing the 4 mini-preview icons via nb.c0$c.i closedScale < 0.46f vs big icons ~0.63f).
-        // - a3.n1$e.d(dg.c, float, float) (dg.c$d interface): fires every frame for alphaType=1 (smallBgView).
-        // - a3.n1.l1(boolean, String): end/cleanup of open/close animation to restore Liquid Glass cleanly.
-        val n1StartRunnableClass = XposedHelpers.findClassIfExists("a3.n1\$b", cl)
-        if (n1StartRunnableClass != null) {
-            hookMethodSafe(n1StartRunnableClass, "run") {
+        // Dynamic OriginFolderAnimManager hooks (open/close animations & seamless preview tile crossfade)
+        symbols?.folderAnimStartRunnableClass?.let { startRunnableCls ->
+            hookMethodSafe(startRunnableCls, "run") {
                 object : XC_MethodHook() {
                     override fun afterHookedMethod(param: MethodHookParam) {
                         handleN1AnimStart(param.thisObject, cl)
@@ -618,119 +514,66 @@ object LiquidGlassViewHooks {
                 }
             }
         }
-        val springBaseClass = XposedHelpers.findClassIfExists("dg.c", cl)
-        val n1ScaleListenerClass = XposedHelpers.findClassIfExists("a3.n1\$c", cl)
-        if (n1ScaleListenerClass != null && springBaseClass != null) {
-            hookMethodSafe(
-                n1ScaleListenerClass,
-                "d",
-                springBaseClass,
-                Float::class.javaPrimitiveType!!,
-                Float::class.javaPrimitiveType!!
-            ) {
+        symbols?.folderAnimSpringListenerMethods.orEmpty().forEach { listenerMethod ->
+            hookResolvedMethodSafe(listenerMethod, "OriginFolderAnim.springListener") {
                 object : XC_MethodHook() {
                     override fun afterHookedMethod(param: MethodHookParam) {
-                        val value = (param.args[1] as? Float) ?: return
-                        handleN1ScaleFrame(param.thisObject, value, cl)
+                        handleSpringAnimFrame(param.thisObject, cl)
                     }
                 }
             }
         }
-        val n1AlphaListenerClass = XposedHelpers.findClassIfExists("a3.n1\$e", cl)
-        if (n1AlphaListenerClass != null && springBaseClass != null) {
-            hookMethodSafe(
-                n1AlphaListenerClass,
-                "d",
-                springBaseClass,
-                Float::class.javaPrimitiveType!!,
-                Float::class.javaPrimitiveType!!
-            ) {
-                object : XC_MethodHook() {
-                    override fun afterHookedMethod(param: MethodHookParam) {
-                        handleN1AlphaFrame(param.thisObject, cl)
-                    }
-                }
-            }
-        }
-        val n1ManagerClass = XposedHelpers.findClassIfExists("a3.n1", cl)
-        val originFolderMainClass = XposedHelpers.findClassIfExists(
-            "com.bbk.launcher2.folder.OriginFolderMain",
-            cl
-        )
-        if (n1ManagerClass != null) {
-            hookMethodSafe(
-                n1ManagerClass,
-                "V0",
-                Boolean::class.javaPrimitiveType!!
-            ) {
+        symbols?.folderAnimReverseMethod?.let { revMethod ->
+            hookResolvedMethodSafe(revMethod, "OriginFolderAnim.reverse") {
                 object : XC_MethodHook() {
                     override fun afterHookedMethod(param: MethodHookParam) {
                         val reversed = (param.result as? Boolean) ?: false
                         if (!reversed) return
-                        val newIsOpen = (param.args[0] as? Boolean) ?: return
+                        val newIsOpen = (param.args.getOrNull(0) as? Boolean) ?: return
                         handleN1ReverseAnim(param.thisObject, newIsOpen, cl)
                     }
                 }
             }
-            if (customItemIconClass != null) {
-                hookMethodSafe(
-                    n1ManagerClass,
-                    "m1",
-                    List::class.java,
-                    List::class.java,
-                    customItemIconClass,
-                    List::class.java,
-                    List::class.java,
-                    Boolean::class.javaPrimitiveType!!
-                ) {
-                    object : XC_MethodHook() {
-                        @Suppress("UNCHECKED_CAST")
-                        override fun afterHookedMethod(param: MethodHookParam) {
-                            val bigViews = param.args[0] as? List<*> ?: emptyList<Any>()
-                            val extraViews = param.args[1] as? List<*> ?: emptyList<Any>()
-                            val smallBgView = param.args[2] as? View
-                            val gViews = param.args[3] as? List<*> ?: emptyList<Any>()
-                            val hViews = param.args[4] as? List<*> ?: emptyList<Any>()
-                            val isOpen = (param.args[5] as? Boolean) ?: return
-                            val combined = ArrayList<View>(
-                                bigViews.size + extraViews.size + gViews.size + hViews.size
-                            )
-                            for (it in bigViews) if (it is View) combined.add(it)
-                            for (it in extraViews) if (it is View) combined.add(it)
-                            for (it in gViews) if (it is View) combined.add(it)
-                            for (it in hViews) if (it is View) combined.add(it)
-                            prepareN1PreFrameViews(param.thisObject, combined, smallBgView, isOpen, cl)
-                        }
+        }
+        symbols?.folderAnimPreFrameMethod?.let { preFrameMethod ->
+            hookResolvedMethodSafe(preFrameMethod, "OriginFolderAnim.preFrame") {
+                object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        val bigViews = param.args.getOrNull(0) as? List<*> ?: emptyList<Any>()
+                        val extraViews = param.args.getOrNull(1) as? List<*> ?: emptyList<Any>()
+                        val smallBgView = param.args.getOrNull(2) as? View
+                        val gViews = param.args.getOrNull(3) as? List<*> ?: emptyList<Any>()
+                        val hViews = param.args.getOrNull(4) as? List<*> ?: emptyList<Any>()
+                        val isOpen = (param.args.getOrNull(5) as? Boolean) ?: return
+                        val combined = ArrayList<View>(
+                            bigViews.size + extraViews.size + gViews.size + hViews.size
+                        )
+                        for (it in bigViews) if (it is View) combined.add(it)
+                        for (it in extraViews) if (it is View) combined.add(it)
+                        for (it in gViews) if (it is View) combined.add(it)
+                        for (it in hViews) if (it is View) combined.add(it)
+                        prepareN1PreFrameViews(param.thisObject, combined, smallBgView, isOpen, cl)
                     }
                 }
             }
-            hookMethodSafe(
-                n1ManagerClass,
-                "l1",
-                Boolean::class.javaPrimitiveType!!,
-                String::class.java
-            ) {
+        }
+        symbols?.folderAnimEndMethod?.let { endMethod ->
+            hookResolvedMethodSafe(endMethod, "OriginFolderAnim.end") {
                 object : XC_MethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
-                        val isOpen = (param.args[0] as? Boolean) ?: return
+                        val isOpen = (param.args.getOrNull(0) as? Boolean) ?: return
                         handleN1AnimEnd(param.thisObject, isOpen, cl)
                     }
                 }
             }
         }
-        val c0BaseClass = XposedHelpers.findClassIfExists("nb.c0", cl)
-        if (c0BaseClass != null) {
-            hookMethodSafe(
-                c0BaseClass,
-                "c0",
-                View::class.java,
-                Boolean::class.javaPrimitiveType!!
-            ) {
+        symbols?.folderAnimHwLayerMethod?.let { hwLayerMethod ->
+            hookResolvedMethodSafe(hwLayerMethod, "OriginFolderAnim.setHwLayer") {
                 object : XC_MethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
-                        val enableHw = (param.args[1] as? Boolean) ?: return
+                        val enableHw = (param.args.getOrNull(1) as? Boolean) ?: return
                         if (!enableHw) return
-                        val view = param.args[0] as? View ?: return
+                        val view = param.args.getOrNull(0) as? View ?: return
                         val ctx = view.context ?: AndroidAppHelper.currentApplication() ?: return
                         val config = ConfigReader.getSnapshot(ctx)
                         if (!config.enabled || config.mode != IconMode.LIQUID_GLASS) return
@@ -744,6 +587,11 @@ object LiquidGlassViewHooks {
                 }
             }
         }
+
+        val originFolderMainClass = XposedHelpers.findClassIfExists(
+            "com.bbk.launcher2.folder.OriginFolderMain",
+            cl
+        )
         if (originFolderMainClass != null) {
             hookMethodSafe(
                 View::class.java,
@@ -815,23 +663,11 @@ object LiquidGlassViewHooks {
             }
         }
 
-        val itemInfoClass = XposedHelpers.findClassIfExists(
-            "com.bbk.launcher2.launcherCommon.mode.e",
-            cl
-        )
-        val baseIconHelperClass = XposedHelpers.findClassIfExists("d1.b", cl)
-        if (baseIconHelperClass != null && itemInfoClass != null) {
-            hookMethodSafe(
-                baseIconHelperClass,
-                "f",
-                View::class.java,
-                itemInfoClass,
-                Boolean::class.javaPrimitiveType!!,
-                Boolean::class.javaPrimitiveType!!
-            ) {
+        symbols?.baseIconSnapshotMethod?.let { baseSnapMethod ->
+            hookResolvedMethodSafe(baseSnapMethod, "BaseIconInfoHelper.snapshot") {
                 object : XC_MethodHook() {
                     override fun afterHookedMethod(param: MethodHookParam) {
-                        val view = param.args[0] as? View ?: return
+                        val view = param.args.getOrNull(0) as? View ?: return
                         val origBmp = param.result as? Bitmap ?: return
                         val replaced = compositeLiquidGlassIntoIconWindow(view, origBmp)
                         if (replaced != null) {
@@ -842,16 +678,8 @@ object LiquidGlassViewHooks {
             }
         }
 
-        val originFolderInfoHelperClass = XposedHelpers.findClassIfExists("d1.h", cl)
-        if (originFolderInfoHelperClass != null && itemInfoClass != null) {
-            hookMethodSafe(
-                originFolderInfoHelperClass,
-                "f",
-                View::class.java,
-                itemInfoClass,
-                Boolean::class.javaPrimitiveType!!,
-                Boolean::class.javaPrimitiveType!!
-            ) {
+        symbols?.originFolderSnapshotMethod?.let { folderSnapMethod ->
+            hookResolvedMethodSafe(folderSnapMethod, "OriginFolderInfoHelper.snapshot") {
                 object : XC_MethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
                         inOriginFolderSnapshot.set(true)
@@ -864,19 +692,12 @@ object LiquidGlassViewHooks {
             }
         }
 
-        val iconUtilitiesClass = XposedHelpers.findClassIfExists("f4.t", cl)
-        if (iconUtilitiesClass != null) {
-            hookMethodSafe(
-                iconUtilitiesClass,
-                "Z",
-                View::class.java,
-                Int::class.javaPrimitiveType!!,
-                Int::class.javaPrimitiveType!!
-            ) {
+        symbols?.getViewBitmapMethod?.let { viewBmpMethod ->
+            hookResolvedMethodSafe(viewBmpMethod, "IconUtilities.getViewBitmap") {
                 object : XC_MethodHook() {
                     override fun afterHookedMethod(param: MethodHookParam) {
                         if (inOriginFolderSnapshot.get() != true) return
-                        val folderIcon = param.args[0] as? View ?: return
+                        val folderIcon = param.args.getOrNull(0) as? View ?: return
                         val origBmp = param.result as? Bitmap ?: return
                         val replaced = compositeOriginFolderIntoIconWindow(folderIcon, origBmp)
                         if (replaced != null) {
@@ -888,10 +709,17 @@ object LiquidGlassViewHooks {
         }
     }
 
-    /**
-     * Re-syncs all live attached ItemIcon / MorphItemIcon views immediately when config changes
-     * (e.g., toggling Liquid Glass on/off or changing Liquid Glass tint color).
-     */
+    private fun isTrackedGlassCandidate(
+        view: View,
+        itemIconClass: Class<*>,
+        previewContainerClass: Class<*>?,
+        customItemIconClass: Class<*>?
+    ): Boolean {
+        return itemIconClass.isInstance(view) ||
+            (previewContainerClass != null && previewContainerClass.isInstance(view)) ||
+            (customItemIconClass != null && customItemIconClass.isInstance(view))
+    }
+
     fun refreshAllAttachedViews(cl: ClassLoader) {
         mainHandler.post {
             glassSnapshotCache.clear()
@@ -942,7 +770,7 @@ object LiquidGlassViewHooks {
         val config = ConfigReader.getSnapshot(ctx)
 
         if (!config.enabled || config.mode != IconMode.LIQUID_GLASS || view.visibility == View.GONE) {
-            clearIfApplied(view, cl)
+            clearIfApplied(view)
             return
         }
 
@@ -954,20 +782,16 @@ object LiquidGlassViewHooks {
         val sig = buildGlassSignature(config, glassColors)
         view.rootView?.let { activeLauncherRootRef = WeakReference(it) }
 
-        // ContainerForPreviewInFolder (the 117x117 2x2 sub-grid tile inside closed 2x1 / 2x2 folders):
-        // Replace Vivo's opaque milky-gray preview square with the EXACT SAME real native 117x117 GPU
-        // Liquid Glass tile as sibling OriginFolderClickIcons, while the 4 tiny 49px icons sitting on top
-        // stay 100% pure native glyphs (zero fake drawn boxes, zero white swipe flash!).
         if (isFolderPreviewContainerView(view)) {
             if (viewW < 48 || viewH < 48) {
-                clearIfApplied(view, cl)
+                clearIfApplied(view)
                 return
             }
             if (view.background != null) {
                 view.background = null
             }
             val minor = min(viewW, viewH).toFloat()
-            val cornerRadius = resolveProportionalFolderCornerRadius(minor, cl)
+            val cornerRadius = resolveProportionalFolderCornerRadius(minor)
             val prev = trackedViews[view]
             if (prev != null && prev.applied && prev.configSignature == sig &&
                 LiquidGlassMath.isSubstantiallySameRect(
@@ -979,7 +803,8 @@ object LiquidGlassViewHooks {
                 return
             }
             val region = RectF(0f, 0f, viewW.toFloat(), viewH.toFloat())
-            val ok = applyNativeLiquidGlass(view, region, cornerRadius, glassColors, cl)
+            val resetFirst = prev != null && prev.applied && prev.configSignature != sig
+            val ok = applyNativeLiquidGlass(view, region, cornerRadius, glassColors, resetFirst)
             if (ok) {
                 trackedViews[view] = AppliedGlassState(
                     configSignature = sig,
@@ -995,19 +820,16 @@ object LiquidGlassViewHooks {
             return
         }
 
-        // Animated folder preview background tile (a3.z1.p0, OriginFolderCustomItemIcon with
-        // customStartAlpha == -1f && customEndAlpha == -1f): replace Vivo's milky-gray gradient
-        // bitmap with real native GPU Liquid Glass matched 1:1 to 1x1 ItemIcon & ContainerForPreviewInFolder!
         if (isAnimatedPreviewCustomIconView(view)) {
             if (viewW < 64 || viewH < 64) {
-                clearIfApplied(view, cl)
+                clearIfApplied(view)
                 return
             }
             val region = resolveAnimatedPreviewRect(viewW, viewH)
             val rectW = region.width()
             val rectH = region.height()
             if (rectW < 48f || rectH < 48f) return
-            val cornerRadius = resolveCornerRadiusPx(1, 1, rectW, rectH, cl)
+            val cornerRadius = resolveCornerRadiusPx(1, 1, rectW, rectH)
             val prev = trackedViews[view]
             if (prev != null && prev.applied && prev.configSignature == sig &&
                 LiquidGlassMath.isSubstantiallySameRect(
@@ -1018,7 +840,8 @@ object LiquidGlassViewHooks {
             ) {
                 return
             }
-            val ok = applyNativeLiquidGlass(view, region, cornerRadius, glassColors, cl)
+            val resetFirst = prev != null && prev.applied && prev.configSignature != sig
+            val ok = applyNativeLiquidGlass(view, region, cornerRadius, glassColors, resetFirst)
             if (ok) {
                 setViewMaterialAlpha(view, view.alpha.coerceIn(0f, 1f))
                 trackedViews[view] = AppliedGlassState(
@@ -1040,7 +863,7 @@ object LiquidGlassViewHooks {
 
         val pkg = extractPackageName(view)
         if (!pkg.isNullOrEmpty() && config.isPackageExcluded(pkg)) {
-            clearIfApplied(view, cl)
+            clearIfApplied(view)
             return
         }
 
@@ -1050,7 +873,7 @@ object LiquidGlassViewHooks {
         } catch (_: Throwable) {
             null
         } ?: run {
-            clearIfApplied(view, cl)
+            clearIfApplied(view)
             return
         }
 
@@ -1059,32 +882,18 @@ object LiquidGlassViewHooks {
         val boundsH = topDrawable.bounds.height().let { if (it > 0) it else topDrawable.intrinsicHeight }
         val minBounds = if (isFolderClickIcon) 24 else 36
         if (boundsW < minBounds || boundsH < minBounds) {
-            clearIfApplied(view, cl)
+            clearIfApplied(view)
             return
         }
 
-        // Tiny 2x2 mini-preview icons sitting inside ContainerForPreviewInFolder (~49x49px,
-        // getIconType() != 0): leave 100% pure native glyphs without any fake drawn outline or
-        // flickering GPU blur pass! ContainerForPreviewInFolder itself provides the matching 117x117
-        // Liquid Glass tile behind all 4 mini glyphs.
         if (isFolderClickIcon && isFolderMiniPreviewIcon(view, viewW, viewH)) {
-            clearIfApplied(view, cl)
+            clearIfApplied(view)
             return
         }
 
         val (spanX, spanY) = if (isFolderClickIcon) (1 to 1) else extractSpan(view)
         val bitmap = (topDrawable as? BitmapDrawable)?.bitmap
 
-        // Exact icon drawable bounds in ItemIcon local coordinates (verified on PD2403 against
-        // OriginFolderIconBlurView 15,19-448,205, ContainerForPreviewInFolder 117x117, and
-        // 1x1 Monochrome squircle 15,19-201,205):
-        // - For clickable OriginFolderClickIcon (getIconType() == 0, 137x137 cell), inset by OriginOS's
-        //   exact getIconDrawableTransparentSize() (z3 ~= 10px) so the Liquid Glass tile is 117x117px,
-        //   flush with ContainerForPreviewInFolder and preserving the native 20px inter-icon gap!
-        // - For normal 1x1 icons, Launcher already trims IconRedrawManager output to the exact 1x1 square
-        //   (e.g. 186x186 inside 216x258 cell), so applying pre-cut maskBitmap insets would double-shrink.
-        // - Dynamic icons like BBKClock use a custom non-square ClockDrawable spanning full view height
-        //   (216x258); snapping them to the canonical 1x1 square keeps Clock flush with neighbor Dock icons!
         val rectLeft: Float
         val rectTop: Float
         val rectRight: Float
@@ -1099,7 +908,6 @@ object LiquidGlassViewHooks {
             val insetPx = if (z3 > 1f && z3 < rawSquare * 0.25f) {
                 ceil(z3.toDouble()).toFloat()
             } else {
-                // Native OriginOS 7 folder visual ratio: 117 / 137 = 0.854 -> ~7.3% inset per side
                 ceil((rawSquare * 0.073f).toDouble()).toFloat()
             }
             val tileSize = (rawSquare - insetPx * 2f).coerceAtLeast(32f)
@@ -1149,14 +957,14 @@ object LiquidGlassViewHooks {
         val rectW = rectRight - rectLeft
         val rectH = rectBottom - rectTop
         if (rectW < 32f || rectH < 32f) {
-            clearIfApplied(view, cl)
+            clearIfApplied(view)
             return
         }
 
         val cornerRadius = if (isFolderClickIcon) {
-            resolveProportionalFolderCornerRadius(min(rectW, rectH), cl, view)
+            resolveProportionalFolderCornerRadius(min(rectW, rectH), view)
         } else {
-            resolveCornerRadiusPx(spanX, spanY, rectW, rectH, cl)
+            resolveCornerRadiusPx(spanX, spanY, rectW, rectH)
         }
 
         val prev = trackedViews[view]
@@ -1171,7 +979,8 @@ object LiquidGlassViewHooks {
         }
 
         val region = RectF(rectLeft, rectTop, rectRight, rectBottom)
-        val ok = applyNativeLiquidGlass(view, region, cornerRadius, glassColors, cl)
+        val resetFirst = prev != null && prev.applied && prev.configSignature != sig
+        val ok = applyNativeLiquidGlass(view, region, cornerRadius, glassColors, resetFirst)
         if (ok) {
             trackedViews[view] = AppliedGlassState(
                 configSignature = sig,
@@ -1193,93 +1002,111 @@ object LiquidGlassViewHooks {
         region: RectF,
         cornerRadius: Float,
         glassColors: LiquidGlassColors,
-        cl: ClassLoader
+        resetMaterialFirst: Boolean = false
     ): Boolean {
-        resolveSdkReflection(cl)
-        if (!sdkAvailable) return false
+        resolveViewMaterialReflection()
+        if (!hardwareGlassSupported) return false
 
         return try {
-            val builder = if (materialTMethod != null && materialCallbackObj != null) {
-                materialTMethod!!.invoke(null, view, materialCallbackObj)
-            } else {
-                materialSMethod?.invoke(null, view)
-            } ?: return false
+            if (resetMaterialFirst) {
+                try {
+                    viewClearMaterialMethod?.invoke(view)
+                } catch (_: Throwable) {
+                }
+            }
+
+            val setMatResult = viewSetMaterialMethod!!.invoke(view, 0, 2)
+            if ((setMatResult as? Boolean) == false) {
+                return false
+            }
 
             val optical = LiquidGlassMath.computeOpticalParams(region.width(), region.height())
 
-            // Build OriginOS 7 BlurMaskParams (exact d9/e 3-layer schema + finalOpacity=1.0f, finalFusion=0)
-            val maskBuilder = blurMaskBuilderCtor!!.newInstance(
-                LiquidGlassMath.BASE_SATURATION,
-                optical.blurRadius
-            )
-            val layer1 = maskLayerCtor!!.newInstance(
-                glassColors.glassTintRgb,
-                glassColors.glassTintOpacity,
-                0
-            )
-            val layer2 = maskLayerCtor!!.newInstance(
-                glassColors.frostLayerRgb,
-                glassColors.frostLayerOpacity,
-                glassColors.frostLayerFusion
-            )
-            val layer3 = maskLayerCtor!!.newInstance(
-                LiquidGlassMath.CLEAR_WHITE_RGB,
-                0.0f,
-                0
-            )
-            blurMaskBuilderGMethod!!.invoke(maskBuilder, layer1)
-            blurMaskBuilderGMethod!!.invoke(maskBuilder, layer2)
-            blurMaskBuilderGMethod!!.invoke(maskBuilder, layer3)
-            blurMaskBuilderIMethod!!.invoke(maskBuilder, 1.0f, 0)
-            val blurMaskParams = blurMaskBuilderHMethod!!.invoke(maskBuilder)
-
-            // Apply exact OriginOS 7 Strong Liquid Glass builder sequence (verified in bn/l.A & d9/e.v)
-            builderA0Method!!.invoke(builder, 0, 2)
-            builderIMethod?.invoke(builder, true) // G2 superellipse squircle!
-            builderH0Method?.invoke(builder, 120) // 120 FPS!
-            builderFMethod?.invoke(builder, LiquidGlassMath.BASE_BLUR_ITERATION)
-            builderWMethod?.invoke(builder, optical.refractionIntensity, optical.refractionRange)
-            builderYMethod?.invoke(
-                builder,
-                glassColors.strokeLightColor,
-                glassColors.strokeLightAlpha,
-                0.0f,
-                1.0f,
-                1.0f,
-                optical.strokeWidth,
-                LiquidGlassMath.BASE_STROKE_SATURATION
-            )
-            builderE0Method?.invoke(builder, blurMaskParams)
-            if (cornerRadius > 0f) {
-                builderC0Method?.invoke(builder, cornerRadius)
-            }
-            // Clear White shares Launcher's native group 3 (zero extra blur pass, 1:1 with system folders);
-            // Tinted modes (System Default, Material You, Custom) use dedicated group 7 so VivoBlurRender
-            // applies the icon's own tinted mask color instead of reusing ShortcutAndWidgetContainer's clear cache!
-            builderJ0Method?.invoke(builder, if (glassColors.isClearWhite) 3 else 7)
-            // Exact bn/l.A() parity: alpha=1.0f, forceUpdateBg=false (enables setBlurShareBackground(true)),
-            // drawOnHwUnderlay=false! Without i0(false), VivoBlurRender keeps mForceUpdateBackground=true
-            // and skips shared wallpaper blur inside Launcher's ShortcutAndWidgetContainer batch.
-            builderB0Method?.invoke(builder, 1.0f)
-            builderI0Method?.invoke(builder, false)
-            builderG0Method?.invoke(builder, false)
-            if (builderM0Method != null && cornerRadius > 0f) {
-                builderM0Method!!.invoke(builder, region, cornerRadius)
+            viewEnableG2StyleMethod?.invoke(view, true)
+            if (viewSetMaterialFps1Method != null) {
+                viewSetMaterialFps1Method!!.invoke(view, 120)
             } else {
-                builderL0Method?.invoke(builder, region)
+                viewSetMaterialFps2Method?.invoke(view, 120, false)
+            }
+            viewChooseBlurIterMethod?.invoke(view, LiquidGlassMath.BASE_BLUR_ITERATION)
+            viewSetGlassEffectMethod?.invoke(
+                view,
+                optical.refractionIntensity,
+                optical.refractionRange
+            )
+            if (viewSetInnerStroke7Method != null) {
+                viewSetInnerStroke7Method!!.invoke(
+                    view,
+                    glassColors.strokeLightColor,
+                    glassColors.strokeLightAlpha,
+                    0.0f,
+                    1.0f,
+                    1.0f,
+                    optical.strokeWidth,
+                    LiquidGlassMath.BASE_STROKE_SATURATION
+                )
+            } else {
+                viewSetInnerStroke6Method?.invoke(
+                    view,
+                    glassColors.strokeLightColor,
+                    glassColors.strokeLightAlpha,
+                    0.0f,
+                    1.0f,
+                    1.0f,
+                    optical.strokeWidth
+                )
+            }
+
+            if (viewSetMaterialCustomized13Method != null) {
+                viewSetMaterialCustomized13Method!!.invoke(
+                    view,
+                    LiquidGlassMath.BASE_SATURATION,
+                    optical.blurRadius,
+                    glassColors.glassTintRgb,
+                    glassColors.glassTintOpacity,
+                    0,
+                    glassColors.frostLayerRgb,
+                    glassColors.frostLayerOpacity,
+                    glassColors.frostLayerFusion,
+                    LiquidGlassMath.CLEAR_WHITE_RGB,
+                    0.0f,
+                    0,
+                    1.0f,
+                    0
+                )
+            } else {
+                viewSetMaterialCustomized10Method?.invoke(
+                    view,
+                    LiquidGlassMath.BASE_SATURATION,
+                    optical.blurRadius,
+                    glassColors.glassTintRgb,
+                    glassColors.glassTintOpacity,
+                    0,
+                    glassColors.frostLayerRgb,
+                    glassColors.frostLayerOpacity,
+                    glassColors.frostLayerFusion,
+                    1.0f,
+                    0
+                )
+            }
+
+            if (cornerRadius > 0f) {
+                viewSetCornerRadiusMethod?.invoke(view, cornerRadius)
+            }
+            viewSetGroupIdMethod?.invoke(view, if (glassColors.isClearWhite) 3 else 7)
+            viewSetMaterialAlphaMethod?.invoke(view, 1.0f)
+            viewSetForceUpdateBgMethod?.invoke(view, false)
+            viewSetDrawOnHwUnderlayMethod?.invoke(view, false)
+            if (viewSetRegionRadiusMethod != null && cornerRadius > 0f) {
+                viewSetRegionRadiusMethod!!.invoke(view, region, cornerRadius)
+            } else {
+                viewSetRegionMethod?.invoke(view, region)
             }
             if (glassColors.isClearWhite) {
-                builderVMethod?.invoke(builder, 2)
+                viewSetBlurDynColorMethod?.invoke(view, 2)
             }
-            builderDMethod!!.invoke(builder)
-
-            // CRITICAL (verified via live libhwui BackdropBlurDrawable trace):
-            // Never set LiquidGlassBatchType=CHILD on ItemIcon/MorphItemIcon — ShortcutAndWidgetContainer's
-            // liquidGlassGroup_draw skips MorphItemIcon quads (glassQuads.empty()) while CHILD also suppresses
-            // the view's own BackdropBlurDrawable::onDraw. Keeping NONE (0) lets every icon render its own
-            // native GPU Liquid Glass with independent corner radius, region, refraction, and custom tint!
             try {
-                setBatchTypeMethod?.invoke(view, 0)
+                viewSetBatchTypeMethod?.invoke(view, 0)
             } catch (_: Throwable) {
             }
             view.invalidate()
@@ -1290,30 +1117,22 @@ object LiquidGlassViewHooks {
         }
     }
 
-    private fun clearIfApplied(view: View, cl: ClassLoader) {
+    private fun clearIfApplied(view: View) {
         val prev = trackedViews[view]
         if (isFolderPreviewContainerView(view)) {
             restorePreviewContainerBackgroundIfNeeded(view)
         }
         if (prev != null && prev.applied) {
-            clearGlassFromView(view, cl)
+            clearGlassFromView(view)
             trackedViews[view] = prev.copy(applied = false)
         }
     }
 
-    private fun clearGlassFromView(view: View, cl: ClassLoader) {
+    private fun clearGlassFromView(view: View) {
         if (isFolderPreviewContainerView(view)) {
             restorePreviewContainerBackgroundIfNeeded(view)
         }
-        resolveSdkReflection(cl)
-        try {
-            materialClearAndRemoveMethod?.invoke(null, view)
-        } catch (_: Throwable) {
-        }
-        try {
-            clearMaterialMethod?.invoke(null, view)
-        } catch (_: Throwable) {
-        }
+        resolveViewMaterialReflection()
         try {
             viewClearMaterialMethod?.invoke(view)
         } catch (_: Throwable) {
@@ -1397,7 +1216,7 @@ object LiquidGlassViewHooks {
     }
 
     private fun setViewMaterialAlpha(view: View, alpha: Float) {
-        val method = setMaterialAlphaMethod ?: return
+        val method = viewSetMaterialAlphaMethod ?: return
         try {
             method.invoke(view, alpha.coerceIn(0f, 1f))
             view.invalidate()
@@ -1405,31 +1224,95 @@ object LiquidGlassViewHooks {
         }
     }
 
+    private fun resolveFolderAnimTagId(ctx: Context?): Int {
+        if (!folderAnimTagResolved && ctx != null) {
+            val id = try {
+                ctx.resources.getIdentifier("tag_os6_0_folder_anim_params", "id", LAUNCHER_PACKAGE)
+            } catch (_: Throwable) {
+                0
+            }
+            if (id != 0) {
+                folderAnimTagId = id
+            }
+            folderAnimTagResolved = true
+        }
+        return folderAnimTagId
+    }
+
+    private fun findD0Field(manager: Any, d0Cls: Class<*>): Field? {
+        val mgrCls = manager.javaClass
+        c0D0FieldCache[mgrCls]?.let { return it }
+        var cur: Class<*>? = mgrCls
+        var found: Field? = null
+        while (cur != null && cur != Any::class.java) {
+            val match = cur.declaredFields.firstOrNull { it.type == d0Cls }
+            if (match != null) {
+                match.isAccessible = true
+                found = match
+                break
+            }
+            cur = cur.superclass
+        }
+        c0D0FieldCache[mgrCls] = found
+        return found
+    }
+
+    private fun findLayersListField(manager: Any): Field? {
+        val cls = symbolsRef?.folderAnimBaseClass ?: manager.javaClass.superclass ?: manager.javaClass
+        c0LayersFieldCache[cls]?.let { return it }
+        val match = cls.declaredFields.firstOrNull { f ->
+            !Modifier.isStatic(f.modifiers) && List::class.java.isAssignableFrom(f.type)
+        }?.apply { isAccessible = true }
+        c0LayersFieldCache[cls] = match
+        return match
+    }
+
+    private fun getListFieldsFor(clazz: Class<*>): List<Field> {
+        return listFieldsCache.getOrPut(clazz) {
+            val out = ArrayList<Field>()
+            var cur: Class<*>? = clazz
+            while (cur != null && cur != Any::class.java) {
+                for (f in cur.declaredFields) {
+                    if (!Modifier.isStatic(f.modifiers) && List::class.java.isAssignableFrom(f.type)) {
+                        f.isAccessible = true
+                        out.add(f)
+                    }
+                }
+                cur = cur.superclass
+            }
+            out
+        }
+    }
+
     private fun readN1BaseClosedScale(manager: Any?): Float {
         if (manager == null) return 0f
+        val d0Cls = symbolsRef?.d0Class ?: return 0f
+        val scaleField = symbolsRef?.d0BaseScaleField ?: return 0f
         return try {
-            val d0 = c0D0Field?.get(manager) ?: return 0f
-            d0BaseScaleField?.getFloat(d0) ?: 0f
+            val d0Field = findD0Field(manager, d0Cls) ?: return 0f
+            val d0 = d0Field.get(manager) ?: return 0f
+            scaleField.getFloat(d0)
         } catch (_: Throwable) {
             0f
         }
     }
 
     private fun readMiniClosedScale(view: View, baseScale: Float): Float {
+        val tagId = resolveFolderAnimTagId(view.context)
+        if (tagId == 0) return -1f
         val tag = try {
-            view.getTag(N1_ANIM_TAG_ID)
+            view.getTag(tagId)
         } catch (_: Throwable) {
             null
         } ?: return -1f
+        val scaleField = symbolsRef?.c0AnimDataClosedScaleField ?: return -1f
         val closedScale = try {
-            c0AnimDataClosedScaleField?.getFloat(tag) ?: return -1f
+            if (!scaleField.declaringClass.isInstance(tag)) return -1f
+            scaleField.getFloat(tag)
         } catch (_: Throwable) {
             return -1f
         }
         if (closedScale <= 0.01f) return -1f
-        // In OriginFolderAnimManager (a3.n1.f1):
-        // - Big clickable folder icons get tag.i = d0.o * 1.0
-        // - The 4 mini-preview icons inside ContainerForPreviewInFolder get tag.i = d0.o * (d2.z / d2.t) ~= 0.42 * d0.o
         val isMini = if (baseScale > 0.05f) {
             closedScale < baseScale * 0.72f
         } else {
@@ -1453,7 +1336,7 @@ object LiquidGlassViewHooks {
                 (lastMiniGlassAlpha[view] ?: 0f) > 0f
             suppressedMiniAnimViews.add(view)
             if (needsClear) {
-                forceClearGlass(view, cl)
+                forceClearGlass(view)
             }
             lastMiniGlassAlpha[view] = 0f
             return
@@ -1483,7 +1366,7 @@ object LiquidGlassViewHooks {
         folderAnimGeneration++
 
         val layers = try {
-            c0LayersField?.get(manager) as? List<*>
+            findLayersListField(manager)?.get(manager) as? List<*>
         } catch (_: Throwable) {
             null
         } ?: return
@@ -1492,23 +1375,25 @@ object LiquidGlassViewHooks {
         for (layer in layers) {
             if (layer == null) continue
             try {
-                val smallBg = c0LayerSmallBgField?.get(layer) as? View
-                if (smallBg != null && isAnimatedPreviewCustomIconView(smallBg)) {
-                    if (smallBg.layerType != View.LAYER_TYPE_NONE) {
-                        smallBg.setLayerType(View.LAYER_TYPE_NONE, null)
+                // Check any direct View field on layer (e.g. smallBg OriginFolderCustomItemIcon)
+                for (f in layer.javaClass.declaredFields) {
+                    if (Modifier.isStatic(f.modifiers)) continue
+                    if (View::class.java.isAssignableFrom(f.type)) {
+                        f.isAccessible = true
+                        val v = f.get(layer) as? View ?: continue
+                        if (isAnimatedPreviewCustomIconView(v)) {
+                            if (v.layerType != View.LAYER_TYPE_NONE) {
+                                v.setLayerType(View.LAYER_TYPE_NONE, null)
+                            }
+                            if (v.width > 0 && v.height > 0 && trackedViews[v]?.applied != true) {
+                                syncViewOnMainThread(v, cl)
+                            }
+                            setViewMaterialAlpha(v, v.alpha.coerceIn(0f, 1f))
+                        }
                     }
-                    if (smallBg.width > 0 && smallBg.height > 0 && trackedViews[smallBg]?.applied != true) {
-                        syncViewOnMainThread(smallBg, cl)
-                    }
-                    setViewMaterialAlpha(smallBg, smallBg.alpha.coerceIn(0f, 1f))
                 }
-                val subLists = listOfNotNull(
-                    c0LayerBigViewsField?.get(layer) as? List<*>,
-                    c0LayerExtraViewsField?.get(layer) as? List<*>,
-                    c0LayerGViewsField?.get(layer) as? List<*>,
-                    c0LayerHViewsField?.get(layer) as? List<*>
-                )
-                for (subList in subLists) {
+                for (listField in getListFieldsFor(layer.javaClass)) {
+                    val subList = listField.get(layer) as? List<*> ?: continue
                     for (item in subList) {
                         val view = item as? View ?: continue
                         if (view.layerType != View.LAYER_TYPE_NONE) {
@@ -1569,10 +1454,8 @@ object LiquidGlassViewHooks {
             val miniClosedScale = readMiniClosedScale(view, baseScale)
             if (miniClosedScale > 0f) {
                 if (isOpen) {
-                    // Opening from closed 4-icon mini-preview: clear individual glass tiles
-                    // BEFORE frame 0 so there is zero 2-frame 4-mini-box flash inside smallBgView!
                     suppressedMiniAnimViews.add(view)
-                    forceClearGlass(view, cl)
+                    forceClearGlass(view)
                     lastMiniGlassAlpha[view] = 0f
                 } else {
                     syncMiniPreviewGlassForScale(view, miniClosedScale, cl)
@@ -1626,53 +1509,37 @@ object LiquidGlassViewHooks {
         val config = ConfigReader.getSnapshot(ctx)
         if (!config.enabled || config.mode != IconMode.LIQUID_GLASS) return
 
-        val rawIsOpen = try {
-            n1bIsOpenField?.getBoolean(runnable) ?: return
-        } catch (_: Throwable) {
-            return
-        }
-        val manager = try {
-            n1bManagerField?.get(runnable)
-        } catch (_: Throwable) {
-            null
-        }
-        val rev = try {
-            (c0IsReverseField?.get(manager) as? Boolean) == true
-        } catch (_: Throwable) {
-            false
-        }
-        val effectiveIsOpen = rawIsOpen xor rev
-        lastFolderAnimIsOpen = effectiveIsOpen
-        folderAnimGeneration++
-        val baseScale = readN1BaseClosedScale(manager)
+        val mgrCls = symbolsRef?.folderAnimMgrClass
+        var manager: Any? = null
+        var isOpen: Boolean? = null
+        val listCandidates = ArrayList<List<*>>()
 
-        val smallBgList = try {
-            n1bSmallBgListField?.get(runnable) as? List<*>
-        } catch (_: Throwable) {
-            null
-        }
-        if (smallBgList != null) {
-            for (item in smallBgList) {
-                val view = item as? View ?: continue
-                if (view.layerType != View.LAYER_TYPE_NONE) {
-                    view.setLayerType(View.LAYER_TYPE_NONE, null)
-                }
-                if (isAnimatedPreviewCustomIconView(view)) {
-                    if (view.width > 0 && view.height > 0 && trackedViews[view]?.applied != true) {
-                        syncViewOnMainThread(view, cl)
+        for (f in runnable.javaClass.declaredFields) {
+            if (Modifier.isStatic(f.modifiers)) continue
+            f.isAccessible = true
+            try {
+                when {
+                    f.type == Boolean::class.javaPrimitiveType -> {
+                        if (isOpen == null) isOpen = f.getBoolean(runnable)
                     }
-                    setViewMaterialAlpha(view, view.alpha.coerceIn(0f, 1f))
+                    mgrCls != null && mgrCls.isAssignableFrom(f.type) -> {
+                        manager = f.get(runnable)
+                    }
+                    List::class.java.isAssignableFrom(f.type) -> {
+                        (f.get(runnable) as? List<*>)?.let { listCandidates.add(it) }
+                    }
                 }
+            } catch (_: Throwable) {
             }
         }
 
-        val lists = listOfNotNull(
-            try { n1bBigViewsField?.get(runnable) as? List<*> } catch (_: Throwable) { null },
-            try { n1bSmallViewsField?.get(runnable) as? List<*> } catch (_: Throwable) { null },
-            try { n1bExtraViewsField?.get(runnable) as? List<*> } catch (_: Throwable) { null },
-            try { n1bExtraSmallViewsField?.get(runnable) as? List<*> } catch (_: Throwable) { null }
-        )
-        for (list in lists) {
+        if (isOpen != null) {
+            lastFolderAnimIsOpen = isOpen
+        }
+        folderAnimGeneration++
+        val baseScale = readN1BaseClosedScale(manager)
+
+        for (list in listCandidates) {
             for (item in list) {
                 val view = item as? View ?: continue
                 if (viewAlphaHiddenIcons.remove(view)) {
@@ -1682,28 +1549,34 @@ object LiquidGlassViewHooks {
                 if (view.layerType != View.LAYER_TYPE_NONE) {
                     view.setLayerType(View.LAYER_TYPE_NONE, null)
                 }
-                if (view.javaClass.name.contains("OriginFolderCustomItemIcon")) continue
-                val miniClosedScale = readMiniClosedScale(view, baseScale)
-                if (miniClosedScale > 0f) {
-                    syncMiniPreviewGlassForScale(view, miniClosedScale, cl)
-                } else {
-                    suppressedMiniAnimViews.remove(view)
+                if (isAnimatedPreviewCustomIconView(view)) {
                     if (view.width > 0 && view.height > 0 && trackedViews[view]?.applied != true) {
                         syncViewOnMainThread(view, cl)
                     }
-                    setViewMaterialAlpha(view, 1f)
+                    setViewMaterialAlpha(view, view.alpha.coerceIn(0f, 1f))
+                } else if (!view.javaClass.name.contains("OriginFolderCustomItemIcon")) {
+                    val miniClosedScale = readMiniClosedScale(view, baseScale)
+                    if (miniClosedScale > 0f) {
+                        syncMiniPreviewGlassForScale(view, miniClosedScale, cl)
+                    } else {
+                        suppressedMiniAnimViews.remove(view)
+                        if (view.width > 0 && view.height > 0 && trackedViews[view]?.applied != true) {
+                            syncViewOnMainThread(view, cl)
+                        }
+                        setViewMaterialAlpha(view, 1f)
+                    }
                 }
             }
         }
     }
 
-    private fun forceClearGlass(view: View, cl: ClassLoader) {
+    private fun forceClearGlass(view: View) {
         lastMiniGlassAlpha.remove(view)
         if (view.layerType != View.LAYER_TYPE_NONE) {
             view.setLayerType(View.LAYER_TYPE_NONE, null)
         }
         setViewMaterialAlpha(view, 0f)
-        clearGlassFromView(view, cl)
+        clearGlassFromView(view)
         trackedViews[view]?.let { prev ->
             if (prev.applied) {
                 trackedViews[view] = prev.copy(applied = false)
@@ -1712,26 +1585,30 @@ object LiquidGlassViewHooks {
         view.invalidate()
     }
 
-    private fun handleN1ScaleFrame(listener: Any?, rawProgress: Float, cl: ClassLoader) {
+    private fun handleSpringAnimFrame(listener: Any?, cl: ClassLoader) {
         if (listener == null) return
         val ctx = AndroidAppHelper.currentApplication() ?: return
         val config = ConfigReader.getSnapshot(ctx)
         if (!config.enabled || config.mode != IconMode.LIQUID_GLASS) return
 
-        val views = try {
-            n1cViewsField?.get(listener) as? List<*>
-        } catch (_: Throwable) {
-            null
-        } ?: return
-        if (views.isEmpty()) return
-
-        val manager = try {
-            n1cManagerField?.get(listener)
-        } catch (_: Throwable) {
-            null
+        val mgrCls = symbolsRef?.folderAnimMgrClass
+        var manager: Any? = null
+        var views: List<*>? = null
+        for (f in listener.javaClass.declaredFields) {
+            if (Modifier.isStatic(f.modifiers)) continue
+            f.isAccessible = true
+            try {
+                if (views == null && List::class.java.isAssignableFrom(f.type)) {
+                    views = f.get(listener) as? List<*>
+                } else if (manager == null && mgrCls != null && mgrCls.isAssignableFrom(f.type)) {
+                    manager = f.get(listener)
+                }
+            } catch (_: Throwable) {
+            }
         }
-        val baseScale = readN1BaseClosedScale(manager)
+        if (views.isNullOrEmpty()) return
 
+        val baseScale = readN1BaseClosedScale(manager)
         for (item in views) {
             val view = item as? View ?: continue
             if (isAnimatedPreviewCustomIconView(view)) {
@@ -1751,37 +1628,6 @@ object LiquidGlassViewHooks {
         }
     }
 
-    private fun handleN1AlphaFrame(listener: Any?, cl: ClassLoader) {
-        if (listener == null) return
-        val ctx = AndroidAppHelper.currentApplication() ?: return
-        val config = ConfigReader.getSnapshot(ctx)
-        if (!config.enabled || config.mode != IconMode.LIQUID_GLASS) return
-
-        val alphaType = try {
-            n1eAlphaTypeField?.getInt(listener) ?: return
-        } catch (_: Throwable) {
-            return
-        }
-        if (alphaType != 1) return
-
-        val views = try {
-            n1eViewsField?.get(listener) as? List<*>
-        } catch (_: Throwable) {
-            null
-        } ?: return
-
-        // alphaType == 1: smallBgView (OriginFolderCustomItemIcon) — mirror its exact animated alpha
-        // into MaterialSDK so the 117x117 Liquid Glass tile fades 0->1 on close and 1->0 on open!
-        for (item in views) {
-            val view = item as? View ?: continue
-            if (!isAnimatedPreviewCustomIconView(view)) continue
-            if (view.width > 0 && view.height > 0 && trackedViews[view]?.applied != true) {
-                syncViewOnMainThread(view, cl)
-            }
-            setViewMaterialAlpha(view, view.alpha.coerceIn(0f, 1f))
-        }
-    }
-
     private fun handleN1AnimEnd(manager: Any?, isOpen: Boolean, cl: ClassLoader) {
         if (manager == null) return
         val ctx = AndroidAppHelper.currentApplication() ?: return
@@ -1792,7 +1638,7 @@ object LiquidGlassViewHooks {
         folderAnimGeneration++
 
         val layers = try {
-            c0LayersField?.get(manager) as? List<*>
+            findLayersListField(manager)?.get(manager) as? List<*>
         } catch (_: Throwable) {
             null
         } ?: return
@@ -1801,24 +1647,11 @@ object LiquidGlassViewHooks {
         for (layer in layers) {
             if (layer == null) continue
             try {
-                (c0LayerBigViewsField?.get(layer) as? List<*>)?.forEach {
-                    if (it is View && !it.javaClass.name.contains("OriginFolderCustomItemIcon")) {
-                        viewsToRestore.add(it)
-                    }
-                }
-                (c0LayerExtraViewsField?.get(layer) as? List<*>)?.forEach {
-                    if (it is View && !it.javaClass.name.contains("OriginFolderCustomItemIcon")) {
-                        viewsToRestore.add(it)
-                    }
-                }
-                (c0LayerGViewsField?.get(layer) as? List<*>)?.forEach {
-                    if (it is View && !it.javaClass.name.contains("OriginFolderCustomItemIcon")) {
-                        viewsToRestore.add(it)
-                    }
-                }
-                (c0LayerHViewsField?.get(layer) as? List<*>)?.forEach {
-                    if (it is View && !it.javaClass.name.contains("OriginFolderCustomItemIcon")) {
-                        viewsToRestore.add(it)
+                for (listField in getListFieldsFor(layer.javaClass)) {
+                    (listField.get(layer) as? List<*>)?.forEach {
+                        if (it is View && !it.javaClass.name.contains("OriginFolderCustomItemIcon")) {
+                            viewsToRestore.add(it)
+                        }
                     }
                 }
             } catch (_: Throwable) {
@@ -1827,7 +1660,6 @@ object LiquidGlassViewHooks {
         if (viewsToRestore.isEmpty()) return
 
         if (isOpen) {
-            // Folder finished opening: ensure every icon inside has crisp 100% Liquid Glass.
             for (v in viewsToRestore) {
                 lastMiniGlassAlpha.remove(v)
                 suppressedMiniAnimViews.remove(v)
@@ -1847,9 +1679,6 @@ object LiquidGlassViewHooks {
             }
             scheduleFolderOpenCapture(220L)
         } else {
-            // Folder finished closing: keep mini-preview icons cleared & in suppressedMiniAnimViews
-            // so Frame 0 of the next open never flashes 4 mini glass boxes inside smallBgView.
-            // Ensure non-suppressed big icons retain crisp 100% Liquid Glass at LAYER_TYPE_NONE.
             val baseScale = readN1BaseClosedScale(manager)
             for (v in viewsToRestore) {
                 lastMiniGlassAlpha.remove(v)
@@ -1859,7 +1688,7 @@ object LiquidGlassViewHooks {
                 if (isMiniPreviewAnimIcon(v, baseScale) || suppressedMiniAnimViews.contains(v)) {
                     suppressedMiniAnimViews.add(v)
                     if (trackedViews[v]?.applied == true) {
-                        forceClearGlass(v, cl)
+                        forceClearGlass(v)
                     }
                 } else if (v.isAttachedToWindow && v.width > 0 && v.height > 0) {
                     if (trackedViews[v]?.applied != true) {
@@ -1910,20 +1739,52 @@ object LiquidGlassViewHooks {
         }
     }
 
+    private fun resolveAnimBoostReflection() {
+        if (animBoostResolved) return
+        synchronized(reflectionLock) {
+            if (animBoostResolved) return
+            try {
+                val cls = Class.forName("android.view.VivoAsyncAnimBoost")
+                animBoostGetInstanceMethod = findMethodOrNull(cls, "getInstance")
+                animBoostGetLooperMethod = findMethodOrNull(cls, "getAnimLooper")
+                animBoostSetViewAlphaMethod = findMethodOrNull(
+                    cls,
+                    "setViewAlpha",
+                    View::class.java,
+                    Float::class.javaPrimitiveType!!
+                )
+            } catch (_: Throwable) {
+            } finally {
+                animBoostResolved = true
+            }
+        }
+    }
+
     private fun setAsyncViewAlpha(view: View, alpha: Float) {
-        val getAppTrans = f4dGetAppTransMethod ?: return
-        val getExec = appTransGetExecutorMethod ?: return
-        val setAlpha = eiSetViewAlphaMethod ?: return
+        val clamped = alpha.coerceIn(0f, 1f)
+        resolveAnimBoostReflection()
         try {
-            val api = getAppTrans.invoke(null) ?: return
-            val exec = getExec.invoke(api) ?: return
-            setAlpha.invoke(exec, view, alpha.coerceIn(0f, 1f))
+            val boost = animBoostGetInstanceMethod?.invoke(null)
+            val animLooper = boost?.let { animBoostGetLooperMethod?.invoke(it) as? Looper }
+            val myLooper = Looper.myLooper()
+            if (animLooper != null && myLooper === animLooper && animBoostSetViewAlphaMethod != null) {
+                animBoostSetViewAlphaMethod!!.invoke(null, view, clamped)
+                return
+            }
+            if (myLooper === Looper.getMainLooper()) {
+                view.alpha = clamped
+            } else {
+                mainHandler.post { view.alpha = clamped }
+            }
         } catch (_: Throwable) {
+            if (Looper.myLooper() === Looper.getMainLooper()) {
+                view.alpha = clamped
+            }
         }
     }
 
     private fun isAppTransitionRunning(): Boolean {
-        val getAppTrans = f4dGetAppTransMethod ?: return false
+        val getAppTrans = symbolsRef?.appTransGetterMethod ?: return false
         val isRunning = appTransIsRunningMethod ?: return false
         return try {
             val api = getAppTrans.invoke(null) ?: return false
@@ -2630,17 +2491,12 @@ object LiquidGlassViewHooks {
         }
     }
 
-    /**
-     * Computes exact corner radius for closed-folder 117x117 tiles matched proportionally to 1x1
-     * ItemIcon's corner radius so closing an opened folder has ZERO corner curvature snap!
-     */
     private fun resolveProportionalFolderCornerRadius(
         tileSizePx: Float,
-        cl: ClassLoader,
         folderClickView: View? = null
     ): Float {
         val base1x1 = canonical1x1SizePx.takeIf { it in 120..260 }?.toFloat() ?: 186f
-        val r1x1 = resolveCornerRadiusPx(1, 1, base1x1, base1x1, cl)
+        val r1x1 = resolveCornerRadiusPx(1, 1, base1x1, base1x1)
         val scaled = r1x1 * (tileSizePx / base1x1)
         if (scaled > 4f && scaled <= tileSizePx * 0.50f) {
             return scaled
@@ -2658,8 +2514,7 @@ object LiquidGlassViewHooks {
     private fun extractPackageName(view: View): String? {
         return try {
             val info = itemIconGetInfoMethod?.invoke(view) ?: view.tag ?: return null
-            val pkg = XposedHelpers.callMethod(info, "getPackageName") as? String
-            if (!pkg.isNullOrBlank()) pkg else null
+            LauncherSymbolResolver.extractPackageName(info)
         } catch (_: Throwable) {
             null
         }
@@ -2669,22 +2524,28 @@ object LiquidGlassViewHooks {
         try {
             val cellSpan = itemIconGetCellAndSpanMethod?.invoke(view)
             if (cellSpan != null) {
-                val cField = cellSpanCField ?: try {
-                    cellSpan.javaClass.getDeclaredField("c").apply { isAccessible = true }.also {
-                        cellSpanCField = it
+                val xField = symbolsRef?.cellSpanXField ?: cellSpanFallbackXField ?: run {
+                    val intFields = cellSpan.javaClass.declaredFields.filter {
+                        !Modifier.isStatic(it.modifiers) && it.type == Int::class.javaPrimitiveType
                     }
-                } catch (_: Throwable) {
-                    null
-                }
-                val dField = cellSpanDField ?: try {
-                    cellSpan.javaClass.getDeclaredField("d").apply { isAccessible = true }.also {
-                        cellSpanDField = it
+                    if (intFields.size >= 4) {
+                        intFields[2].apply { isAccessible = true }.also { cellSpanFallbackXField = it }
+                    } else {
+                        null
                     }
-                } catch (_: Throwable) {
-                    null
                 }
-                val sx = (cField?.getInt(cellSpan) ?: 1).coerceAtLeast(1)
-                val sy = (dField?.getInt(cellSpan) ?: 1).coerceAtLeast(1)
+                val yField = symbolsRef?.cellSpanYField ?: cellSpanFallbackYField ?: run {
+                    val intFields = cellSpan.javaClass.declaredFields.filter {
+                        !Modifier.isStatic(it.modifiers) && it.type == Int::class.javaPrimitiveType
+                    }
+                    if (intFields.size >= 4) {
+                        intFields[3].apply { isAccessible = true }.also { cellSpanFallbackYField = it }
+                    } else {
+                        null
+                    }
+                }
+                val sx = (xField?.getInt(cellSpan) ?: 1).coerceAtLeast(1)
+                val sy = (yField?.getInt(cellSpan) ?: 1).coerceAtLeast(1)
                 return sx to sy
             }
         } catch (_: Throwable) {
@@ -2696,19 +2557,22 @@ object LiquidGlassViewHooks {
         spanX: Int,
         spanY: Int,
         rectW: Float,
-        rectH: Float,
-        cl: ClassLoader
+        rectH: Float
     ): Float {
         val minor = min(rectW, rectH)
-        try {
-            val deformMgr = deformMgrB0Method?.invoke(null)
-            if (deformMgr != null && deformMgrCMethod != null) {
-                val r = (deformMgrCMethod!!.invoke(deformMgr, spanX, spanY) as? Int) ?: 0
-                if (r > 0 && r <= (minor * 0.52f)) {
-                    return r.toFloat()
+        val getInst = symbolsRef?.deformMgrGetInstanceMethod
+        val getRadius = symbolsRef?.deformMgrCornerRadiusMethod
+        if (getInst != null && getRadius != null) {
+            try {
+                val deformMgr = getInst.invoke(null)
+                if (deformMgr != null) {
+                    val r = (getRadius.invoke(deformMgr, spanX, spanY) as? Int) ?: 0
+                    if (r > 0 && r <= (minor * 0.52f)) {
+                        return r.toFloat()
+                    }
                 }
+            } catch (_: Throwable) {
             }
-        } catch (_: Throwable) {
         }
         return minor * 0.24f
     }
@@ -2718,249 +2582,96 @@ object LiquidGlassViewHooks {
             "${colors.glassTintOpacity}|${colors.strokeLightColor}|${colors.glyphColor}"
     }
 
-    private fun resolveSdkReflection(cl: ClassLoader) {
-        if (sdkResolved) return
+    private fun resolveViewMaterialReflection() {
+        if (viewApiResolved) return
         synchronized(reflectionLock) {
-            if (sdkResolved) return
+            if (viewApiResolved) return
             try {
-                val materialClass = Class.forName("com.spacesystem.materialsdk.Material", false, cl)
-                val callbackClass = Class.forName("com.spacesystem.materialsdk.Material\$f", false, cl)
-                val builderClass = Class.forName("com.spacesystem.materialsdk.b", false, cl)
-                val maskParamsClass = Class.forName("com.spacesystem.materialsdk.a", false, cl)
-                val maskBuilderClass = Class.forName("com.spacesystem.materialsdk.a\$a", false, cl)
-                val maskLayerClass = Class.forName("ok.f0", false, cl)
+                val viewCls = View::class.java
+                val iT = Int::class.javaPrimitiveType!!
+                val fT = Float::class.javaPrimitiveType!!
+                val bT = Boolean::class.javaPrimitiveType!!
 
-                materialTMethod = try {
-                    materialClass.getDeclaredMethod("t", View::class.java, callbackClass)
-                        .apply { isAccessible = true }
-                } catch (_: Throwable) {
-                    null
-                }
-                materialSMethod = try {
-                    materialClass.getDeclaredMethod("s", View::class.java)
-                        .apply { isAccessible = true }
-                } catch (_: Throwable) {
-                    null
-                }
-                materialClearAndRemoveMethod = try {
-                    materialClass.getDeclaredMethod("l", View::class.java)
-                        .apply { isAccessible = true }
-                } catch (_: Throwable) {
-                    null
-                }
-
-                val bnlClass = try {
-                    Class.forName("bn.l", false, cl)
-                } catch (_: Throwable) {
-                    null
-                }
-                if (bnlClass != null) {
-                    materialCallbackObj = try {
-                        bnlClass.getDeclaredField("a").apply { isAccessible = true }.get(null)
-                    } catch (_: Throwable) {
-                        null
-                    }
-                    clearMaterialMethod = try {
-                        bnlClass.getDeclaredMethod("h", View::class.java).apply { isAccessible = true }
-                    } catch (_: Throwable) {
-                        null
-                    }
-                }
-
-                builderA0Method = builderClass.getDeclaredMethod(
-                    "a0",
-                    Int::class.javaPrimitiveType!!,
-                    Int::class.javaPrimitiveType!!
-                ).apply { isAccessible = true }
-                builderIMethod = findMethodOrNull(builderClass, "I", Boolean::class.javaPrimitiveType!!)
-                builderH0Method = findMethodOrNull(builderClass, "h0", Int::class.javaPrimitiveType!!)
-                builderFMethod = findMethodOrNull(builderClass, "F", Int::class.javaPrimitiveType!!)
-                builderWMethod = findMethodOrNull(
-                    builderClass,
-                    "W",
-                    Float::class.javaPrimitiveType!!,
-                    Float::class.javaPrimitiveType!!
+                viewSetMaterialMethod = findMethodOrNull(viewCls, "setMaterial", iT, iT)
+                viewEnableG2StyleMethod = findMethodOrNull(viewCls, "enableMaterialG2Style", bT)
+                viewSetMaterialFps1Method = findMethodOrNull(viewCls, "setMaterialFPS", iT)
+                viewSetMaterialFps2Method = findMethodOrNull(viewCls, "setMaterialFPS", iT, bT)
+                viewChooseBlurIterMethod = findMethodOrNull(viewCls, "chooseMaterialBlurIteration", iT)
+                viewSetGlassEffectMethod = findMethodOrNull(viewCls, "setGlassEffectCustomized", fT, fT)
+                viewSetInnerStroke7Method = findMethodOrNull(
+                    viewCls, "setGlassEffectInnerStrokeLight", iT, fT, fT, fT, fT, iT, fT
                 )
-                builderYMethod = findMethodOrNull(
-                    builderClass,
-                    "Y",
-                    Int::class.javaPrimitiveType!!,
-                    Float::class.javaPrimitiveType!!,
-                    Float::class.javaPrimitiveType!!,
-                    Float::class.javaPrimitiveType!!,
-                    Float::class.javaPrimitiveType!!,
-                    Int::class.javaPrimitiveType!!,
-                    Float::class.javaPrimitiveType!!
+                viewSetInnerStroke6Method = findMethodOrNull(
+                    viewCls, "setGlassEffectInnerStrokeLight", iT, fT, fT, fT, fT, iT
                 )
-                builderE0Method = findMethodOrNull(builderClass, "e0", maskParamsClass)
-                builderC0Method = findMethodOrNull(builderClass, "c0", Float::class.javaPrimitiveType!!)
-                builderJ0Method = findMethodOrNull(builderClass, "j0", Int::class.javaPrimitiveType!!)
-                builderB0Method = findMethodOrNull(builderClass, "b0", Float::class.javaPrimitiveType!!)
-                builderI0Method = findMethodOrNull(builderClass, "i0", Boolean::class.javaPrimitiveType!!)
-                builderG0Method = findMethodOrNull(builderClass, "g0", Boolean::class.javaPrimitiveType!!)
-                builderL0Method = findMethodOrNull(builderClass, "l0", RectF::class.java)
-                builderM0Method = findMethodOrNull(
-                    builderClass,
-                    "m0",
-                    RectF::class.java,
-                    Float::class.javaPrimitiveType!!
+                viewSetMaterialCustomized13Method = findMethodOrNull(
+                    viewCls, "setMaterialCustomized",
+                    fT, fT, iT, fT, iT, iT, fT, iT, iT, fT, iT, fT, iT
                 )
-                builderVMethod = findMethodOrNull(builderClass, "V", Int::class.javaPrimitiveType!!)
-                builderDMethod = builderClass.getDeclaredMethod("D").apply { isAccessible = true }
+                viewSetMaterialCustomized10Method = findMethodOrNull(
+                    viewCls, "setMaterialCustomized",
+                    fT, fT, iT, fT, iT, iT, fT, iT, fT, iT
+                )
+                viewSetCornerRadiusMethod = findMethodOrNull(viewCls, "setMaterialCornerRadius", fT)
+                viewSetGroupIdMethod = findMethodOrNull(viewCls, "setMaterialGroupID", iT)
+                viewSetMaterialAlphaMethod = findMethodOrNull(viewCls, "setMaterialAlpha", fT)
+                viewSetForceUpdateBgMethod = findMethodOrNull(viewCls, "setMaterialForceUpdateBg", bT)
+                viewSetDrawOnHwUnderlayMethod = findMethodOrNull(viewCls, "setMaterialDrawOnHwUnderlay", bT)
+                viewSetRegionRadiusMethod = findMethodOrNull(viewCls, "setMaterialRegion", RectF::class.java, fT)
+                viewSetRegionMethod = findMethodOrNull(viewCls, "setMaterialRegion", RectF::class.java)
+                viewSetBlurDynColorMethod = findMethodOrNull(viewCls, "setBlurDynamicColorParams", iT)
+                viewSetBatchTypeMethod = findMethodOrNull(viewCls, "setLiquidGlassBatchType", iT)
+                viewClearMaterialMethod = findMethodOrNull(viewCls, "clearMaterial")
 
-                blurMaskBuilderCtor = maskBuilderClass.getDeclaredConstructor(
-                    Float::class.javaPrimitiveType!!,
-                    Float::class.javaPrimitiveType!!
-                ).apply { isAccessible = true }
-                blurMaskBuilderGMethod = maskBuilderClass.getDeclaredMethod("g", maskLayerClass)
-                    .apply { isAccessible = true }
-                blurMaskBuilderIMethod = maskBuilderClass.getDeclaredMethod(
-                    "i",
-                    Float::class.javaPrimitiveType!!,
-                    Int::class.javaPrimitiveType!!
-                ).apply { isAccessible = true }
-                blurMaskBuilderHMethod = maskBuilderClass.getDeclaredMethod("h")
-                    .apply { isAccessible = true }
-                maskLayerCtor = maskLayerClass.getDeclaredConstructor(
-                    Int::class.javaPrimitiveType!!,
-                    Float::class.javaPrimitiveType!!,
-                    Int::class.javaPrimitiveType!!
-                ).apply { isAccessible = true }
-
-                try {
-                    setBatchTypeMethod = View::class.java.getMethod(
-                        "setLiquidGlassBatchType",
-                        Int::class.javaPrimitiveType!!
-                    ).apply { isAccessible = true }
-                } catch (_: Throwable) {
-                }
-
-                try {
-                    setMaterialAlphaMethod = View::class.java.getDeclaredMethod(
-                        "setMaterialAlpha",
-                        Float::class.javaPrimitiveType!!
-                    ).apply { isAccessible = true }
-                } catch (_: Throwable) {
-                }
-
-                try {
-                    viewClearMaterialMethod = View::class.java.getDeclaredMethod(
-                        "clearMaterial"
-                    ).apply { isAccessible = true }
-                } catch (_: Throwable) {
-                }
-
-                try {
-                    val x3bClass = Class.forName("x3.b", false, cl)
-                    deformMgrB0Method = x3bClass.getDeclaredMethod("b0").apply { isAccessible = true }
-                    deformMgrCMethod = x3bClass.getDeclaredMethod(
-                        "c",
-                        Int::class.javaPrimitiveType!!,
-                        Int::class.javaPrimitiveType!!
-                    ).apply { isAccessible = true }
-                } catch (_: Throwable) {
-                }
-
-                try {
-                    val itemIconClass = Class.forName("com.bbk.launcher2.icon.ItemIcon", false, cl)
-                    itemIconGetInfoMethod = findMethodOrNull(itemIconClass, "getInfo")
-                    itemIconGetCellAndSpanMethod = findMethodOrNull(itemIconClass, "getCellAndSpan")
-                    val qClass = Class.forName("com.bbk.launcher2.launcherCommon.util.q", false, cl)
-                    cellSpanCField = qClass.getDeclaredField("c").apply { isAccessible = true }
-                    cellSpanDField = qClass.getDeclaredField("d").apply { isAccessible = true }
-                } catch (_: Throwable) {
-                }
-
-                try {
-                    val folderClickClass = Class.forName("com.bbk.launcher2.folder.OriginFolderClickIcon", false, cl)
-                    folderClickGetIconTypeMethod = findMethodOrNull(folderClickClass, "getIconType")
-                    folderClickGetTransparentSizeMethod = findMethodOrNull(folderClickClass, "getIconDrawableTransparentSize")
-                    val squareIconClass = Class.forName("com.bbk.launcher2.icon.morph.SquareIcon", false, cl)
-                    squareIconCornerRadiusField = squareIconClass.getDeclaredField("x3").apply { isAccessible = true }
-                    val previewContainerClass = Class.forName("com.bbk.launcher2.folder.ContainerForPreviewInFolder", false, cl)
-                    previewContainerGetBgMethod = findMethodOrNull(previewContainerClass, "getBackgroundPreviewDrawable")
-                } catch (_: Throwable) {
-                }
-
-                try {
-                    val customItemClass = Class.forName("com.bbk.launcher2.folder.OriginFolderCustomItemIcon", false, cl)
-                    customItemGetStartAlphaMethod = findMethodOrNull(customItemClass, "getCustomStartAlpha")
-                    customItemGetEndAlphaMethod = findMethodOrNull(customItemClass, "getCustomEndAlpha")
-                } catch (_: Throwable) {
-                }
-
-                try {
-                    val n1bClass = Class.forName("a3.n1\$b", false, cl)
-                    n1bBigViewsField = n1bClass.getDeclaredField("b").apply { isAccessible = true }
-                    n1bSmallViewsField = n1bClass.getDeclaredField("c").apply { isAccessible = true }
-                    n1bExtraViewsField = n1bClass.getDeclaredField("d").apply { isAccessible = true }
-                    n1bExtraSmallViewsField = n1bClass.getDeclaredField("e").apply { isAccessible = true }
-                    n1bSmallBgListField = n1bClass.getDeclaredField("l").apply { isAccessible = true }
-                    n1bIsOpenField = n1bClass.getDeclaredField("j").apply { isAccessible = true }
-                    n1bManagerField = n1bClass.getDeclaredField("m").apply { isAccessible = true }
-
-                    val n1cClass = Class.forName("a3.n1\$c", false, cl)
-                    n1cViewsField = n1cClass.getDeclaredField("b").apply { isAccessible = true }
-                    n1cIsOpenField = n1cClass.getDeclaredField("c").apply { isAccessible = true }
-                    n1cManagerField = n1cClass.getDeclaredField("d").apply { isAccessible = true }
-
-                    val n1eClass = Class.forName("a3.n1\$e", false, cl)
-                    n1eViewsField = n1eClass.getDeclaredField("c").apply { isAccessible = true }
-                    n1eAlphaTypeField = n1eClass.getDeclaredField("d").apply { isAccessible = true }
-
-                    val c0Class = Class.forName("nb.c0", false, cl)
-                    c0LayersField = c0Class.getDeclaredField("w").apply { isAccessible = true }
-                    c0IsReverseField = c0Class.getDeclaredField("i").apply { isAccessible = true }
-                    c0D0Field = c0Class.getDeclaredField("E").apply { isAccessible = true }
-                    val d0Class = Class.forName("a3.d0", false, cl)
-                    d0BaseScaleField = d0Class.getDeclaredField("o").apply { isAccessible = true }
-                    val c0bClass = Class.forName("nb.c0\$b", false, cl)
-                    c0LayerBigViewsField = c0bClass.getDeclaredField("c").apply { isAccessible = true }
-                    c0LayerExtraViewsField = c0bClass.getDeclaredField("d").apply { isAccessible = true }
-                    c0LayerSmallBgField = c0bClass.getDeclaredField("e").apply { isAccessible = true }
-                    c0LayerGViewsField = c0bClass.getDeclaredField("g").apply { isAccessible = true }
-                    c0LayerHViewsField = c0bClass.getDeclaredField("h").apply { isAccessible = true }
-                    val c0cClass = Class.forName("nb.c0\$c", false, cl)
-                    c0AnimDataClosedScaleField = c0cClass.getDeclaredField("i").apply { isAccessible = true }
-                } catch (_: Throwable) {
-                }
-
-                try {
-                    val originFolderIconClass = Class.forName("com.bbk.launcher2.folder.OriginFolderIcon", false, cl)
-                    originFolderGetContainerMethod = findMethodOrNull(
-                        originFolderIconClass,
-                        "getContainerForIconInFolder"
-                    )
-                    val f4dClass = Class.forName("f4.d", false, cl)
-                    f4dGetAppTransMethod = findMethodOrNull(f4dClass, "O")
-                    val appTransApiClass = Class.forName("apptransition.y", false, cl)
-                    appTransGetExecutorMethod = findMethodOrNull(appTransApiClass, "r0")
-                    appTransIsRunningMethod = findMethodOrNull(appTransApiClass, "isAppOpenOrCloseAnimationRunning")
-                    val eiClass = Class.forName("e.i", false, cl)
-                    eiSetViewAlphaMethod = findMethodOrNull(
-                        eiClass,
-                        "e",
-                        View::class.java,
-                        Float::class.javaPrimitiveType!!
-                    )
-                    val vriClass = Class.forName("android.view.ViewRootImpl", false, cl)
-                    viewRootImplClass = vriClass
-                    viewRootSurfaceField = vriClass.getDeclaredField("mSurface").apply { isAccessible = true }
-                } catch (_: Throwable) {
-                }
-
-                sdkAvailable = (materialTMethod != null || materialSMethod != null) &&
-                    builderA0Method != null &&
-                    builderDMethod != null &&
-                    blurMaskBuilderCtor != null &&
-                    maskLayerCtor != null
-                XposedBridge.log("$TAG: LiquidGlassViewHooks MaterialSDK resolved=$sdkAvailable")
+                hardwareGlassSupported = viewSetMaterialMethod != null &&
+                    (viewSetMaterialCustomized13Method != null || viewSetMaterialCustomized10Method != null)
             } catch (t: Throwable) {
-                sdkAvailable = false
-                XposedBridge.log("$TAG: LiquidGlassViewHooks MaterialSDK reflection failed: ${t.message}")
+                hardwareGlassSupported = false
+                XposedBridge.log("$TAG: LiquidGlassViewHooks View Material API lookup failed: ${t.message}")
             } finally {
-                sdkResolved = true
+                viewApiResolved = true
             }
+        }
+    }
+
+    private fun resolveLauncherViewReflection(cl: ClassLoader, symbols: LauncherSymbols?) {
+        try {
+            val itemIconClass = Class.forName("com.bbk.launcher2.icon.ItemIcon", false, cl)
+            itemIconGetInfoMethod = findMethodOrNull(itemIconClass, "getInfo")
+            itemIconGetCellAndSpanMethod = findMethodOrNull(itemIconClass, "getCellAndSpan")
+        } catch (_: Throwable) {
+        }
+
+        try {
+            val folderClickClass = Class.forName("com.bbk.launcher2.folder.OriginFolderClickIcon", false, cl)
+            folderClickGetIconTypeMethod = findMethodOrNull(folderClickClass, "getIconType")
+            folderClickGetTransparentSizeMethod = findMethodOrNull(folderClickClass, "getIconDrawableTransparentSize")
+            val squareIconClass = Class.forName("com.bbk.launcher2.icon.morph.SquareIcon", false, cl)
+            squareIconCornerRadiusField = squareIconClass.declaredFields.firstOrNull { f ->
+                !Modifier.isStatic(f.modifiers) && f.type == Float::class.javaPrimitiveType
+            }?.apply { isAccessible = true }
+            val previewContainerClass = Class.forName("com.bbk.launcher2.folder.ContainerForPreviewInFolder", false, cl)
+            previewContainerGetBgMethod = findMethodOrNull(previewContainerClass, "getBackgroundPreviewDrawable")
+        } catch (_: Throwable) {
+        }
+
+        try {
+            val customItemClass = Class.forName("com.bbk.launcher2.folder.OriginFolderCustomItemIcon", false, cl)
+            customItemGetStartAlphaMethod = findMethodOrNull(customItemClass, "getCustomStartAlpha")
+            customItemGetEndAlphaMethod = findMethodOrNull(customItemClass, "getCustomEndAlpha")
+        } catch (_: Throwable) {
+        }
+
+        try {
+            val originFolderIconClass = Class.forName("com.bbk.launcher2.folder.OriginFolderIcon", false, cl)
+            originFolderGetContainerMethod = findMethodOrNull(originFolderIconClass, "getContainerForIconInFolder")
+            symbols?.appTransInterfaceClass?.let { iface ->
+                appTransIsRunningMethod = findMethodOrNull(iface, "isAppOpenOrCloseAnimationRunning")
+            }
+            val vriClass = Class.forName("android.view.ViewRootImpl", false, cl)
+            viewRootImplClass = vriClass
+            viewRootSurfaceField = vriClass.getDeclaredField("mSurface").apply { isAccessible = true }
+        } catch (_: Throwable) {
         }
     }
 
@@ -2973,6 +2684,33 @@ object LiquidGlassViewHooks {
             } catch (_: Throwable) {
                 null
             }
+        }
+    }
+
+    private fun hookResolvedMethodSafe(
+        method: Method,
+        label: String,
+        callbackFactory: () -> XC_MethodHook
+    ) {
+        try {
+            XposedBridge.hookMethod(method, callbackFactory())
+        } catch (t: Throwable) {
+            XposedBridge.log("$TAG: LiquidGlassViewHooks hook $label failed: ${t.message}")
+        }
+    }
+
+    private fun hookAllMethodsSafe(
+        clazz: Class<*>,
+        methodName: String,
+        callbackFactory: () -> XC_MethodHook
+    ) {
+        try {
+            val unhooks = XposedBridge.hookAllMethods(clazz, methodName, callbackFactory())
+            if (unhooks.isEmpty()) {
+                XposedBridge.log("$TAG: LiquidGlassViewHooks no methods named $methodName on ${clazz.simpleName}")
+            }
+        } catch (t: Throwable) {
+            XposedBridge.log("$TAG: LiquidGlassViewHooks hookAll ${clazz.simpleName}.$methodName failed: ${t.message}")
         }
     }
 

@@ -57,6 +57,14 @@ object ConfigReader {
         return snapshot
     }
 
+    fun isPrefsReadable(): Boolean {
+        return try {
+            prefs?.file?.canRead() == true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     fun forceReload(): ModuleConfig {
         if (!initialized.get()) {
             init()

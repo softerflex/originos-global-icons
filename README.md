@@ -7,8 +7,9 @@
 ## 🇷🇺 Русский
 
 ### О проекте
-**OriginOS Global Icons** — LSPosed/Xposed-модуль с приложением настроек на Material 3 для китайской прошивки **OriginOS 7** (Android 15–17, протестирован на Vivo / iQOO `PD2403`). Модуль добавляет глобальный перекрас всех иконок приложений, живой эффект **LiquidGlass**, поддержку растянутых плиток рабочего стола, размытие обоев и гибкие исключения без влияния тёмной темы.
+**OriginOS Global Icons** — универсальный LSPosed/Xposed-модуль с приложением настроек на Material 3 для **всех смартфонов на китайской OriginOS 7** (`vivo X200 Pro / Ultra`, `X100`, `iQOO 13`, `iQOO Neo9S Pro+` и др., Android 15–17). Модуль автоматически подстраивается под любую сборку `BBKLauncher2` без привязки к конкретной прошивке и добавляет глобальный перекрас всех иконок, живой эффект **LiquidGlass**, поддержку растянутых плиток, размытие обоев и исключения приложений без влияния тёмной темы.
 
+**Скачать готовый APK:** [GitHub Releases](https://github.com/softerflex/originos-global-icons/releases/latest)
 **Автор:** [@softerflex](https://t.me/softerflex)
 
 ### Возможности
@@ -22,7 +23,8 @@
 - **Независимость от тёмной темы:** вид иконок остаётся одинаковым как в светлой, так и в тёмной теме.
 - **Размытие обоев рабочего стола:** настраиваемое живое размытие только главного экрана (экран блокировки остаётся чётким).
 - **Исключённые приложения:** отдельный экран с поиском и фильтрами (*Все*, *Скачанные*, *Исключённые*) для сохранения оригинальных иконок выбранных программ.
-- **Обновление кэша:** автоматическая инвалидация дискового кэша лаунчера при обновлении модуля и кнопка принудительного сброса с root-правами.
+- **Универсальная совместимость (v1.1.0+):** встроенный DEX-сканер автоматически находит внутренние классы лаунчера под любую версию прошивки OriginOS 7, а живой **LiquidGlass** использует прямые системные API `android.view.View`.
+- **Обновление кэша:** автоматическая инвалидация дискового кэша лаунчера (прямо через `SQLiteDatabase`, работает даже без `sqlite3`) при смене настроек или обновлении модуля + кнопка ручного сброса с root-правами.
 
 ### Установка
 1. **Установите APK** приложения **OriginOS Global Icons** на устройство.
@@ -44,7 +46,7 @@
 - Android SDK `34–35` (`minSdk 34`, `targetSdk 35`), ViewBinding, Material 3 (`1.12.0`)
 - Xposed / LSPosed API (`minApiVersion 93`, `targetApiVersion 100`)
 - Gradle `8.9` (`AGP 8.6.1`)
-- JUnit `4.13.2` + Robolectric `4.13` (**65** unit-тестов в **9** наборах)
+- JUnit `4.13.2` + Robolectric `4.13` (**67** unit-тестов в **10** наборах)
 
 ### Сборка из исходников
 1. Клонируйте репозиторий.
@@ -60,7 +62,7 @@
 ### Структура проекта
 - `app/src/main/java/io/github/originos/globalicons/config/` — модель конфигурации, режимы, палитры и хранилище настроек (`world-readable` + root fallback).
 - `app/src/main/java/io/github/originos/globalicons/render/` — математика монохрома, классификатор системных векторных слоёв, расчёты **LiquidGlass**, резолвер палитр и размытия обоев.
-- `app/src/main/java/io/github/originos/globalicons/xposed/` — Xposed-хуки лаунчера (`com.bbk.launcher2`), кэша, папок, живых часов (`DynamicClockIcon`), **LiquidGlass** и размытия обоев.
+- `app/src/main/java/io/github/originos/globalicons/xposed/` — Xposed-хуки лаунчера (`com.bbk.launcher2`), DEX-сканер (`DexBytecodeScanner`, `LauncherSymbolResolver`), кэш, папки, живые часы (`DynamicClockIcon`), **LiquidGlass** и размытия обоев.
 - `app/src/main/java/io/github/originos/globalicons/ui/` — интерфейс настроек на русском языке (`MainActivity`, `ExclusionListActivity`, `ColorPickerDialog`, `CacheRefreshController`).
 - `app/src/test/java/io/github/originos/globalicons/` — модульные тесты рендеринга, классификатора, палитр и конфигурации.
 - `scripts/` и `tools/` — вспомогательные скрипты проверки устройства и настройки SDK.
@@ -71,8 +73,9 @@
 ## 🇬🇧 English
 
 ### Overview
-**OriginOS Global Icons** is an LSPosed/Xposed module with a Material 3 companion app for **Chinese OriginOS 7** (Android 15–17, tested on Vivo / iQOO `PD2403`). It brings global icon recoloring, a real-time **LiquidGlass** effect, stretched home screen icon support, live home-screen wallpaper blur, and per-app exclusions while keeping icon appearance invariant to Dark Mode.
+**OriginOS Global Icons** is a universal LSPosed/Xposed module with a Material 3 companion app for **all Chinese OriginOS 7 devices** (`vivo X200 Pro / Ultra`, `X100`, `iQOO 13`, `iQOO Neo9S Pro+`, etc., Android 15–17). It automatically adapts to any `BBKLauncher2` APK build without hardcoded obfuscated names, delivering global icon recoloring, real-time **LiquidGlass**, stretched home screen icon support, live home-screen wallpaper blur, and per-app exclusions while keeping icons invariant to Dark Mode.
 
+**Download APK:** [GitHub Releases](https://github.com/softerflex/originos-global-icons/releases/latest)
 **Author:** [@softerflex](https://t.me/softerflex)
 
 ### Features
@@ -85,7 +88,8 @@
 - **Dark-Theme Invariant Icons:** icons retain identical light-pinned styling regardless of system dark mode.
 - **Home Screen Wallpaper Blur:** real-time adjustable blur strictly for the Home Screen while keeping the Lock Screen sharp.
 - **App Exclusions:** searchable, filterable list (*All*, *User Apps*, *Excluded*) to keep original icons for selected apps.
-- **Smart Cache Management:** automatic launcher icon cache invalidation on renderer updates plus manual root-assisted cache cleanup.
+- **Universal OriginOS 7 Compatibility (v1.1.0+):** built-in DEX bytecode scanner resolves obfuscated launcher symbols dynamically for any vivo/iQOO OriginOS 7 firmware, while live **LiquidGlass** uses direct unobfuscated `android.view.View` Material APIs.
+- **Smart Cache Management:** automatic launcher icon cache invalidation directly via `SQLiteDatabase` (works even without `sqlite3`) plus manual root-assisted cache cleanup.
 
 ### Installation
 1. **Install the APK** for **OriginOS Global Icons** on your device.
@@ -107,7 +111,7 @@
 - Android SDK `34–35` (`minSdk 34`, `targetSdk 35`), ViewBinding, Material 3 (`1.12.0`)
 - Xposed / LSPosed API (`minApiVersion 93`, `targetApiVersion 100`)
 - Gradle `8.9` (`AGP 8.6.1`)
-- JUnit `4.13.2` + Robolectric `4.13` (**65** unit tests across **9** test suites)
+- JUnit `4.13.2` + Robolectric `4.13` (**67** unit tests across **10** suites)
 
 ### Build from Source
 1. Clone the repository.
@@ -123,7 +127,7 @@
 ### Project Structure
 - `app/src/main/java/io/github/originos/globalicons/config/` — configuration schema, presets, and repository.
 - `app/src/main/java/io/github/originos/globalicons/render/` — monochrome math, vector layer classifier, **LiquidGlass** math, palette resolution, and wallpaper blur math.
-- `app/src/main/java/io/github/originos/globalicons/xposed/` — Xposed hooks for launcher (`com.bbk.launcher2`), icon cache, folders, live Clock, **LiquidGlass**, and wallpaper blur.
+- `app/src/main/java/io/github/originos/globalicons/xposed/` — Xposed hooks for launcher (`com.bbk.launcher2`), DEX symbol scanner (`DexBytecodeScanner`, `LauncherSymbolResolver`), icon cache, folders, live Clock, **LiquidGlass**, and wallpaper blur.
 - `app/src/main/java/io/github/originos/globalicons/ui/` — Russian Material 3 settings UI (`MainActivity`, `ExclusionListActivity`, `ColorPickerDialog`, `CacheRefreshController`).
 - `app/src/test/java/io/github/originos/globalicons/` — unit test suites for rendering, classification, palettes, and config logic.
 - `scripts/` & `tools/` — device verification and SDK bootstrap helpers.

@@ -22,6 +22,7 @@ class ModuleConfigTest {
         assertEquals(PrefsKeys.DEFAULT_BACK_COLOR, def.customBackColor)
         assertEquals(PrefsKeys.DEFAULT_FORE_COLOR, def.customForeColor)
         assertTrue(def.excludedPackages.isEmpty())
+        assertEquals(0L, def.refreshNonce)
         assertEquals(1L, def.configVersion)
     }
 
@@ -50,6 +51,7 @@ class ModuleConfigTest {
             customBackColor = 0x00112233,
             customForeColor = 0x12445566,
             excludedPackages = setOf("  com.discord ", "", "   ", "com.whatsapp"),
+            refreshNonce = -5L,
             configVersion = 0L
         )
 
@@ -60,6 +62,7 @@ class ModuleConfigTest {
         assertEquals(0xFF112233.toInt(), normalized.customBackColor)
         assertEquals(0xFF445566.toInt(), normalized.customForeColor)
         assertEquals(setOf("com.discord", "com.whatsapp"), normalized.excludedPackages)
+        assertEquals(0L, normalized.refreshNonce)
         assertEquals(1L, normalized.configVersion)
     }
 
@@ -87,6 +90,7 @@ class ModuleConfigTest {
                 .putInt(PrefsKeys.KEY_CUSTOM_BACK_COLOR, 0x00E8F5E9)
                 .putInt(PrefsKeys.KEY_CUSTOM_FORE_COLOR, 0x551B5E20)
                 .putStringSet(PrefsKeys.KEY_EXCLUDED_PACKAGES, setOf(" com.discord ", "", "ru.sberbankmobile"))
+                .putLong(PrefsKeys.KEY_REFRESH_NONCE, 7L)
                 .putLong(PrefsKeys.KEY_CONFIG_VERSION, 42L)
                 .commit()
         }
@@ -98,6 +102,7 @@ class ModuleConfigTest {
         assertEquals(0xFFE8F5E9.toInt(), loaded.customBackColor)
         assertEquals(0xFF1B5E20.toInt(), loaded.customForeColor)
         assertEquals(setOf("com.discord", "ru.sberbankmobile"), loaded.excludedPackages)
+        assertEquals(7L, loaded.refreshNonce)
         assertEquals(42L, loaded.configVersion)
     }
 

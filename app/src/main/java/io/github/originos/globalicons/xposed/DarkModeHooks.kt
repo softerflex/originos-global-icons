@@ -174,196 +174,57 @@ object DarkModeHooks {
             }
         }
 
-        // createIconBitmap(Context, Drawable, String, String, boolean, int)
-        safeHook(
+        // createIconBitmap overloads (Context, Drawable, pkg, act, addBorder[, features])
+        hookAllWithLightPin(
             clazz,
             "createIconBitmap",
-            Context::class.java,
-            Drawable::class.java,
-            String::class.java,
-            String::class.java,
-            Boolean::class.javaPrimitiveType!!,
-            Int::class.javaPrimitiveType!!
-        ) {
-            object : XC_MethodHook(XCallback.PRIORITY_HIGHEST) {
-                override fun beforeHookedMethod(param: MethodHookParam) {
-                    val rawCtx = param.args[0] as? Context
-                    if (!ConfigReader.getSnapshot(rawCtx).enabled) return
+            minArgs = 5,
+            featuresArgIndex = 5,
+            enterRedrawCall = true,
+            requireSecondArgDrawable = true
+        )
 
-                    param.setObjectExtra(EXTRA_ACTIVE, true)
-                    enterIconRedrawCall()
-
-                    val rawFeatures = (param.args[5] as? Int) ?: RenderDecision.FEATURE_CUT_RADIUS
-                    param.args[5] = RenderDecision.sanitizeDarkFeatures(rawFeatures)
-
-                    clearSupportDarkFields(param.thisObject)
-
-                    val lightCtx = if (rawCtx != null) {
-                        LightContextHelper.pinLight(rawCtx).also { param.args[0] = it }
-                    } else {
-                        null
-                    }
-                    val saved = LightContextHelper.pinRedrawManagerContext(param.thisObject, lightCtx)
-                    if (saved != null) {
-                        param.setObjectExtra(EXTRA_SAVED_MCONTEXT, saved)
-                    }
-                }
-
-                override fun afterHookedMethod(param: MethodHookParam) {
-                    if (param.getObjectExtra(EXTRA_ACTIVE) != true) return
-                    try {
-                        val saved = param.getObjectExtra(EXTRA_SAVED_MCONTEXT) as? LightContextHelper.PinnedRedrawContext
-                        LightContextHelper.restoreRedrawManagerContext(param.thisObject, saved)
-                    } finally {
-                        exitIconRedrawCall()
-                    }
-                }
-            }
-        }
-
-        // createDoubleAppBitmap(Context, Drawable, String, String, boolean, int)
-        safeHook(
+        // createDoubleAppBitmap overloads
+        hookAllWithLightPin(
             clazz,
             "createDoubleAppBitmap",
-            Context::class.java,
-            Drawable::class.java,
-            String::class.java,
-            String::class.java,
-            Boolean::class.javaPrimitiveType!!,
-            Int::class.javaPrimitiveType!!
-        ) {
-            object : XC_MethodHook(XCallback.PRIORITY_HIGHEST) {
-                override fun beforeHookedMethod(param: MethodHookParam) {
-                    val rawCtx = param.args[0] as? Context
-                    if (!ConfigReader.getSnapshot(rawCtx).enabled) return
+            minArgs = 5,
+            featuresArgIndex = 5,
+            enterRedrawCall = true,
+            requireSecondArgDrawable = true
+        )
 
-                    param.setObjectExtra(EXTRA_ACTIVE, true)
-                    enterIconRedrawCall()
-
-                    val rawFeatures = (param.args[5] as? Int) ?: RenderDecision.FEATURE_CUT_RADIUS
-                    param.args[5] = RenderDecision.sanitizeDarkFeatures(rawFeatures)
-
-                    clearSupportDarkFields(param.thisObject)
-
-                    val lightCtx = if (rawCtx != null) {
-                        LightContextHelper.pinLight(rawCtx).also { param.args[0] = it }
-                    } else {
-                        null
-                    }
-                    val saved = LightContextHelper.pinRedrawManagerContext(param.thisObject, lightCtx)
-                    if (saved != null) {
-                        param.setObjectExtra(EXTRA_SAVED_MCONTEXT, saved)
-                    }
-                }
-
-                override fun afterHookedMethod(param: MethodHookParam) {
-                    if (param.getObjectExtra(EXTRA_ACTIVE) != true) return
-                    try {
-                        val saved = param.getObjectExtra(EXTRA_SAVED_MCONTEXT) as? LightContextHelper.PinnedRedrawContext
-                        LightContextHelper.restoreRedrawManagerContext(param.thisObject, saved)
-                    } finally {
-                        exitIconRedrawCall()
-                    }
-                }
-            }
-        }
-
-        // getRectIconByMask(Context, int, String, String, int, int)
-        safeHook(
+        // getRectIconByMask overloads
+        hookAllWithLightPin(
             clazz,
             "getRectIconByMask",
-            Context::class.java,
-            Int::class.javaPrimitiveType!!,
-            String::class.java,
-            String::class.java,
-            Int::class.javaPrimitiveType!!,
-            Int::class.javaPrimitiveType!!
-        ) {
-            object : XC_MethodHook(XCallback.PRIORITY_HIGHEST) {
-                override fun beforeHookedMethod(param: MethodHookParam) {
-                    val rawCtx = param.args[0] as? Context
-                    if (!ConfigReader.getSnapshot(rawCtx).enabled) return
+            minArgs = 4,
+            featuresArgIndex = -1,
+            enterRedrawCall = true,
+            requireSecondArgDrawable = false
+        )
 
-                    param.setObjectExtra(EXTRA_ACTIVE, true)
-                    enterIconRedrawCall()
-                    clearSupportDarkFields(param.thisObject)
-
-                    val lightCtx = if (rawCtx != null) {
-                        LightContextHelper.pinLight(rawCtx).also { param.args[0] = it }
-                    } else {
-                        null
-                    }
-                    val saved = LightContextHelper.pinRedrawManagerContext(param.thisObject, lightCtx)
-                    if (saved != null) {
-                        param.setObjectExtra(EXTRA_SAVED_MCONTEXT, saved)
-                    }
-                }
-
-                override fun afterHookedMethod(param: MethodHookParam) {
-                    if (param.getObjectExtra(EXTRA_ACTIVE) != true) return
-                    try {
-                        val saved = param.getObjectExtra(EXTRA_SAVED_MCONTEXT) as? LightContextHelper.PinnedRedrawContext
-                        LightContextHelper.restoreRedrawManagerContext(param.thisObject, saved)
-                    } finally {
-                        exitIconRedrawCall()
-                    }
-                }
-            }
-        }
-
-        // createSimpleIconInTheme(Context, String, String, int, String, int)
-        safeHook(
+        // createSimpleIconInTheme overloads
+        hookAllWithLightPin(
             clazz,
             "createSimpleIconInTheme",
-            Context::class.java,
-            String::class.java,
-            String::class.java,
-            Int::class.javaPrimitiveType!!,
-            String::class.java,
-            Int::class.javaPrimitiveType!!
-        ) {
-            object : XC_MethodHook(XCallback.PRIORITY_HIGHEST) {
-                override fun beforeHookedMethod(param: MethodHookParam) {
-                    val rawCtx = param.args[0] as? Context
-                    if (!ConfigReader.getSnapshot(rawCtx).enabled) return
+            minArgs = 4,
+            featuresArgIndex = 3,
+            enterRedrawCall = false,
+            requireSecondArgDrawable = false
+        )
 
-                    val rawFeatures = (param.args[3] as? Int) ?: 0
-                    param.args[3] = RenderDecision.sanitizeDarkFeatures(rawFeatures)
-
-                    val lightCtx = if (rawCtx != null) {
-                        LightContextHelper.pinLight(rawCtx).also { param.args[0] = it }
-                    } else {
-                        null
-                    }
-                    val saved = LightContextHelper.pinRedrawManagerContext(param.thisObject, lightCtx)
-                    if (saved != null) {
-                        param.setObjectExtra(EXTRA_SAVED_MCONTEXT, saved)
-                    }
-                }
-
-                override fun afterHookedMethod(param: MethodHookParam) {
-                    val saved = param.getObjectExtra(EXTRA_SAVED_MCONTEXT) as? LightContextHelper.PinnedRedrawContext
-                    LightContextHelper.restoreRedrawManagerContext(param.thisObject, saved)
-                }
-            }
-        }
-
-        // createDynamicIcon(Drawable, String, String, boolean, int)
-        safeHook(
-            clazz,
-            "createDynamicIcon",
-            Drawable::class.java,
-            String::class.java,
-            String::class.java,
-            Boolean::class.javaPrimitiveType!!,
-            Int::class.javaPrimitiveType!!
-        ) {
+        // createDynamicIcon overloads (Drawable, String, String, boolean, int)
+        safeHookAll(clazz, "createDynamicIcon") {
             object : XC_MethodHook(XCallback.PRIORITY_HIGHEST) {
                 override fun beforeHookedMethod(param: MethodHookParam) {
                     if (!ConfigReader.getSnapshot().enabled) return
 
-                    val rawFeatures = (param.args[4] as? Int) ?: 0
-                    param.args[4] = RenderDecision.sanitizeDarkFeatures(rawFeatures)
+                    val featuresIdx = if (param.args.size > 4 && param.args[4] is Int) 4 else -1
+                    if (featuresIdx >= 0) {
+                        val rawFeatures = (param.args[featuresIdx] as? Int) ?: 0
+                        param.args[featuresIdx] = RenderDecision.sanitizeDarkFeatures(rawFeatures)
+                    }
 
                     val saved = LightContextHelper.pinRedrawManagerContext(param.thisObject, null)
                     if (saved != null) {
@@ -382,78 +243,34 @@ object DarkModeHooks {
     private fun hookDynamicIcons(cl: ClassLoader) {
         val dynamicIconClass = XposedHelpers.findClassIfExists("com.vivo.content.DynamicIcon", cl)
         if (dynamicIconClass != null) {
-            safeHook(
-                dynamicIconClass,
-                "getIcon",
-                Context::class.java,
-                Boolean::class.javaPrimitiveType!!,
-                Int::class.javaPrimitiveType!!,
-                Int::class.javaPrimitiveType!!,
-                Int::class.javaPrimitiveType!!,
-                Int::class.javaPrimitiveType!!,
-                Int::class.javaPrimitiveType!!,
-                Boolean::class.javaPrimitiveType!!
-            ) {
-                object : XC_MethodHook(XCallback.PRIORITY_HIGHEST) {
-                    override fun beforeHookedMethod(param: MethodHookParam) {
-                        val rawCtx = param.args[0] as? Context
-                        if (!ConfigReader.getSnapshot(rawCtx).enabled) return
-                        if (rawCtx != null) {
-                            param.args[0] = LightContextHelper.pinLight(rawCtx)
-                        }
-                        param.args[7] = false
-                    }
-                }
-            }
+            hookDynamicLightAndNonDark(dynamicIconClass, "getIcon")
         }
 
         val calendarClass = XposedHelpers.findClassIfExists("com.vivo.content.DynamicCalendarIcon", cl)
         if (calendarClass != null) {
-            safeHook(
-                calendarClass,
-                "createExploreDynamicIcon",
-                Context::class.java,
-                Int::class.javaPrimitiveType!!,
-                Int::class.javaPrimitiveType!!,
-                Int::class.javaPrimitiveType!!,
-                Int::class.javaPrimitiveType!!,
-                Int::class.javaPrimitiveType!!,
-                Boolean::class.javaPrimitiveType!!
-            ) {
-                object : XC_MethodHook(XCallback.PRIORITY_HIGHEST) {
-                    override fun beforeHookedMethod(param: MethodHookParam) {
-                        val rawCtx = param.args[0] as? Context
-                        if (!ConfigReader.getSnapshot(rawCtx).enabled) return
-                        if (rawCtx != null) {
-                            param.args[0] = LightContextHelper.pinLight(rawCtx)
-                        }
-                        param.args[6] = false
-                    }
-                }
-            }
+            hookDynamicLightAndNonDark(calendarClass, "createExploreDynamicIcon")
         }
 
         val clockClass = XposedHelpers.findClassIfExists("com.vivo.content.DynamicClockIcon", cl)
         if (clockClass != null) {
-            safeHook(
-                clockClass,
-                "createExploreDynamicIcon",
-                Context::class.java,
-                Int::class.javaPrimitiveType!!,
-                Int::class.javaPrimitiveType!!,
-                Int::class.javaPrimitiveType!!,
-                Int::class.javaPrimitiveType!!,
-                Int::class.javaPrimitiveType!!,
-                Boolean::class.javaPrimitiveType!!
-            ) {
-                object : XC_MethodHook(XCallback.PRIORITY_HIGHEST) {
-                    override fun beforeHookedMethod(param: MethodHookParam) {
-                        val rawCtx = param.args[0] as? Context
-                        if (!ConfigReader.getSnapshot(rawCtx).enabled) return
-                        if (rawCtx != null) {
-                            param.args[0] = LightContextHelper.pinLight(rawCtx)
-                        }
-                        param.args[6] = false
+            hookDynamicLightAndNonDark(clockClass, "createExploreDynamicIcon")
+        }
+    }
+
+    private fun hookDynamicLightAndNonDark(clazz: Class<*>, methodName: String) {
+        safeHookAll(clazz, methodName) {
+            object : XC_MethodHook(XCallback.PRIORITY_HIGHEST) {
+                override fun beforeHookedMethod(param: MethodHookParam) {
+                    val args = param.args
+                    if (args.isEmpty()) return
+                    val rawCtx = args[0] as? Context
+                    if (!ConfigReader.getSnapshot(rawCtx).enabled) return
+                    if (rawCtx != null) {
+                        args[0] = LightContextHelper.pinLight(rawCtx)
+                    }
+                    val lastIdx = args.lastIndex
+                    if (lastIdx >= 1 && args[lastIdx] is Boolean) {
+                        args[lastIdx] = false
                     }
                 }
             }
@@ -466,10 +283,10 @@ object DarkModeHooks {
             cl
         )
         if (iconManagerClass != null) {
-            safeHook(iconManagerClass, "setIsDarkIconMode", Boolean::class.javaPrimitiveType!!) {
+            safeHookAll(iconManagerClass, "setIsDarkIconMode") {
                 object : XC_MethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
-                        if (ConfigReader.getSnapshot().enabled) {
+                        if (ConfigReader.getSnapshot().enabled && param.args.isNotEmpty() && param.args[0] is Boolean) {
                             param.args[0] = false
                         }
                     }
@@ -498,10 +315,10 @@ object DarkModeHooks {
                 XposedBridge.log("$TAG: hook IconRedrawManager constructors failed: ${t.message}")
             }
 
-            safeHook(aarRedrawClass, "setDarkIconMode", Boolean::class.javaPrimitiveType!!) {
+            safeHookAll(aarRedrawClass, "setDarkIconMode") {
                 object : XC_MethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
-                        if (ConfigReader.getSnapshot().enabled) {
+                        if (ConfigReader.getSnapshot().enabled && param.args.isNotEmpty() && param.args[0] is Boolean) {
                             param.args[0] = false
                             clearSupportDarkFields(param.thisObject)
                         }
@@ -509,139 +326,69 @@ object DarkModeHooks {
                 }
             }
 
-            hookAarRedrawMethodWithLightPin(
-                aarRedrawClass,
+            for (methodName in listOf(
                 "createIconBitmap",
-                Context::class.java,
-                Drawable::class.java,
-                String::class.java,
-                String::class.java,
-                Boolean::class.javaPrimitiveType!!
-            )
-            hookAarRedrawMethodWithLightPin(
-                aarRedrawClass,
                 "createDoubleAppBitmap",
-                Context::class.java,
-                Drawable::class.java,
-                String::class.java,
-                String::class.java,
-                Boolean::class.javaPrimitiveType!!
-            )
-            hookAarRedrawMethodWithLightPin(
-                aarRedrawClass,
-                "createIconBitmap",
-                Context::class.java,
-                String::class.java,
-                String::class.java,
-                Boolean::class.javaPrimitiveType!!,
-                Int::class.javaPrimitiveType!!,
-                Int::class.javaPrimitiveType!!
-            )
-            hookAarRedrawMethodWithLightPin(
-                aarRedrawClass,
-                "createIconBitmap",
-                Context::class.java,
-                String::class.java,
-                String::class.java,
-                Boolean::class.javaPrimitiveType!!,
-                Int::class.javaPrimitiveType!!,
-                Int::class.javaPrimitiveType!!,
-                Boolean::class.javaPrimitiveType!!
-            )
-            hookAarRedrawMethodWithLightPin(
-                aarRedrawClass,
-                "createIconBitmap",
-                Context::class.java,
-                String::class.java,
-                String::class.java,
-                Boolean::class.javaPrimitiveType!!,
-                Int::class.javaPrimitiveType!!,
-                Int::class.javaPrimitiveType!!,
-                Boolean::class.javaPrimitiveType!!,
-                Int::class.javaPrimitiveType!!,
-                Int::class.javaPrimitiveType!!,
-                Boolean::class.javaPrimitiveType!!,
-                Boolean::class.javaPrimitiveType!!
-            )
-            hookAarRedrawMethodWithLightPin(
-                aarRedrawClass,
-                "createIconBitmap",
-                Context::class.java,
-                String::class.java,
-                String::class.java,
-                Boolean::class.javaPrimitiveType!!,
-                Int::class.javaPrimitiveType!!,
-                Int::class.javaPrimitiveType!!,
-                Boolean::class.javaPrimitiveType!!,
-                Int::class.javaPrimitiveType!!,
-                Int::class.javaPrimitiveType!!,
-                Boolean::class.javaPrimitiveType!!,
-                Boolean::class.javaPrimitiveType!!,
-                Boolean::class.javaPrimitiveType!!
-            )
-            hookAarRedrawMethodWithLightPin(
-                aarRedrawClass,
                 "createSimpleStyleIcon",
-                Context::class.java,
-                String::class.java,
-                String::class.java,
-                Boolean::class.javaPrimitiveType!!,
-                Int::class.javaPrimitiveType!!,
-                Int::class.javaPrimitiveType!!,
-                Boolean::class.javaPrimitiveType!!,
-                Int::class.javaPrimitiveType!!,
-                Int::class.javaPrimitiveType!!,
-                Boolean::class.javaPrimitiveType!!,
-                Boolean::class.javaPrimitiveType!!
-            )
-            hookAarRedrawMethodWithLightPin(
-                aarRedrawClass,
-                "createSimpleStyleIcon",
-                Context::class.java,
-                String::class.java,
-                String::class.java,
-                Boolean::class.javaPrimitiveType!!,
-                Int::class.javaPrimitiveType!!,
-                Int::class.javaPrimitiveType!!,
-                Boolean::class.javaPrimitiveType!!,
-                Int::class.javaPrimitiveType!!,
-                Int::class.javaPrimitiveType!!,
-                Boolean::class.javaPrimitiveType!!,
-                Boolean::class.javaPrimitiveType!!,
-                Boolean::class.javaPrimitiveType!!
-            )
-            hookAarRedrawMethodWithLightPin(
-                aarRedrawClass,
                 "createClockIconBitmap",
-                Context::class.java,
-                String::class.java,
-                String::class.java,
-                Boolean::class.javaPrimitiveType!!,
-                Int::class.javaPrimitiveType!!,
-                Int::class.javaPrimitiveType!!,
-                String::class.java,
-                Int::class.javaPrimitiveType!!,
-                Boolean::class.javaPrimitiveType!!,
-                Boolean::class.javaPrimitiveType!!
-            )
-            hookAarRedrawMethodWithLightPin(
-                aarRedrawClass,
-                "createIconBitmapForRecStyle",
-                Context::class.java,
-                String::class.java,
-                String::class.java,
-                Boolean::class.javaPrimitiveType!!,
-                Int::class.javaPrimitiveType!!
-            )
+                "createIconBitmapForRecStyle"
+            )) {
+                hookAllAarRedrawMethodWithLightPin(aarRedrawClass, methodName)
+            }
         }
     }
 
-    private fun hookAarRedrawMethodWithLightPin(
+    private fun hookAllWithLightPin(
         clazz: Class<*>,
         methodName: String,
-        vararg paramTypes: Class<*>
+        minArgs: Int,
+        featuresArgIndex: Int,
+        enterRedrawCall: Boolean,
+        requireSecondArgDrawable: Boolean
     ) {
-        safeHook(clazz, methodName, *paramTypes) {
+        safeHookAll(clazz, methodName) {
+            object : XC_MethodHook(XCallback.PRIORITY_HIGHEST) {
+                override fun beforeHookedMethod(param: MethodHookParam) {
+                    val args = param.args
+                    if (args.size < minArgs) return
+                    val rawCtx = args[0] as? Context ?: return
+                    if (requireSecondArgDrawable && args[1] !is Drawable) return
+                    if (!ConfigReader.getSnapshot(rawCtx).enabled) return
+
+                    param.setObjectExtra(EXTRA_ACTIVE, true)
+                    if (enterRedrawCall) {
+                        enterIconRedrawCall()
+                        clearSupportDarkFields(param.thisObject)
+                    }
+                    if (featuresArgIndex in args.indices && args[featuresArgIndex] is Int) {
+                        val rawFeatures = (args[featuresArgIndex] as? Int) ?: RenderDecision.FEATURE_CUT_RADIUS
+                        args[featuresArgIndex] = RenderDecision.sanitizeDarkFeatures(rawFeatures)
+                    }
+
+                    val lightCtx = LightContextHelper.pinLight(rawCtx).also { args[0] = it }
+                    val saved = LightContextHelper.pinRedrawManagerContext(param.thisObject, lightCtx)
+                    if (saved != null) {
+                        param.setObjectExtra(EXTRA_SAVED_MCONTEXT, saved)
+                    }
+                }
+
+                override fun afterHookedMethod(param: MethodHookParam) {
+                    if (param.getObjectExtra(EXTRA_ACTIVE) != true) return
+                    try {
+                        val saved = param.getObjectExtra(EXTRA_SAVED_MCONTEXT) as? LightContextHelper.PinnedRedrawContext
+                        LightContextHelper.restoreRedrawManagerContext(param.thisObject, saved)
+                    } finally {
+                        if (enterRedrawCall) {
+                            exitIconRedrawCall()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun hookAllAarRedrawMethodWithLightPin(clazz: Class<*>, methodName: String) {
+        safeHookAll(clazz, methodName) {
             object : XC_MethodHook(XCallback.PRIORITY_HIGHEST) {
                 override fun beforeHookedMethod(param: MethodHookParam) {
                     val rawCtx = param.args.firstOrNull() as? Context
@@ -672,6 +419,18 @@ object DarkModeHooks {
                     }
                 }
             }
+        }
+    }
+
+    private inline fun safeHookAll(
+        clazz: Class<*>,
+        methodName: String,
+        callbackFactory: () -> XC_MethodHook
+    ) {
+        try {
+            XposedBridge.hookAllMethods(clazz, methodName, callbackFactory())
+        } catch (t: Throwable) {
+            XposedBridge.log("$TAG: hookAll ${clazz.name}.$methodName failed: ${t.message}")
         }
     }
 

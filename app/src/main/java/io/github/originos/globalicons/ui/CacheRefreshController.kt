@@ -13,6 +13,8 @@ object CacheRefreshController {
 
     private const val LAUNCHER_DB_PATH =
         "/data/user_de/0/com.bbk.launcher2/databases/launcher.db"
+    private const val LAUNCHER_CE_DB_PATH =
+        "/data/user/0/com.bbk.launcher2/databases/launcher.db"
 
     private val SAFE_TABLE_NAME_REGEX = Regex("^[A-Za-z0-9_]+$")
 
@@ -52,7 +54,7 @@ object CacheRefreshController {
     ): String {
         val knownSql = buildClearLauncherDbSql(tables)
         val knownSqlStep = if (knownSql.isNotEmpty()) {
-            "\"\$SQLITE_BIN\" $LAUNCHER_DB_PATH '$knownSql' >/dev/null 2>&1 || true; "
+            "\"\$SQLITE_BIN\" \"\$DB_PATH\" '$knownSql' >/dev/null 2>&1 || true; "
         } else {
             ""
         }
@@ -60,12 +62,16 @@ object CacheRefreshController {
             "SQLITE_BIN=\$(command -v sqlite3 2>/dev/null || true); " +
             "if [ -z \"\$SQLITE_BIN\" ] && [ -x /system/bin/sqlite3 ]; then SQLITE_BIN=/system/bin/sqlite3; fi; " +
             "if [ -z \"\$SQLITE_BIN\" ] && [ -x /system/xbin/sqlite3 ]; then SQLITE_BIN=/system/xbin/sqlite3; fi; " +
-            "if [ -n \"\$SQLITE_BIN\" ] && [ -f $LAUNCHER_DB_PATH ]; then " +
+            "if [ -n \"\$SQLITE_BIN\" ]; then " +
+            "for DB_PATH in $LAUNCHER_DB_PATH $LAUNCHER_CE_DB_PATH; do " +
+            "if [ -f \"\$DB_PATH\" ]; then " +
             knownSqlStep +
-            "LOCATION_TABLES=\$(\"\$SQLITE_BIN\" $LAUNCHER_DB_PATH \"SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'location_%';\" 2>/dev/null || true); " +
+            "LOCATION_TABLES=\$(\"\$SQLITE_BIN\" \"\$DB_PATH\" \"SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'location_%';\" 2>/dev/null || true); " +
             "for t in \$LOCATION_TABLES; do " +
             "case \"\$t\" in ''|*[!A-Za-z0-9_]*) continue ;; esac; " +
-            "\"\$SQLITE_BIN\" $LAUNCHER_DB_PATH \"PRAGMA busy_timeout=2000; UPDATE \\\"\$t\\\" SET icon=NULL WHERE icon IS NOT NULL;\" >/dev/null 2>&1 || true; " +
+            "\"\$SQLITE_BIN\" \"\$DB_PATH\" \"PRAGMA busy_timeout=2000; UPDATE \\\"\$t\\\" SET icon=NULL WHERE icon IS NOT NULL;\" >/dev/null 2>&1 || true; " +
+            "done; " +
+            "fi; " +
             "done; " +
             "fi; " +
             "am force-stop com.bbk.launcher2; " +
@@ -88,6 +94,7 @@ object CacheRefreshController {
 
     fun refreshCache(context: Context, onComplete: (RefreshResult) -> Unit) {
         val appContext = context.applicationContext ?: context
+        ConfigRepository.bumpRefreshNonce(appContext)
         ConfigRepository.sendConfigChangedBroadcast(appContext)
         ConfigRepository.sendRefreshIconsBroadcast(appContext)
 

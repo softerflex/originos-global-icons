@@ -6,6 +6,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.database.sqlite.SQLiteDatabase
 import android.os.Handler
 import android.os.Looper
 import de.robv.android.xposed.XC_MethodHook
@@ -14,25 +15,31 @@ import de.robv.android.xposed.XposedHelpers
 import de.robv.android.xposed.callbacks.XC_LoadPackage
 import io.github.originos.globalicons.config.ModuleConfig
 import io.github.originos.globalicons.config.PrefsKeys
+import io.github.originos.globalicons.xposed.LauncherSymbolResolver.LauncherSymbols
+import java.io.File
 import java.lang.ref.WeakReference
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 object LauncherCacheHooks {
     private const val TAG = "OGIcons"
-    private const val CACHE_CLASS = "u3.f"
     private const val PREF_CACHE_STATE = "og_icons_cache_state"
     private const val KEY_LAST_CONFIG_SIG = "last_config_sig"
-    private const val RENDERER_SIG_VERSION = "v7_sys_translucent_tonal_recess"
+    private const val RENDERER_SIG_VERSION = "v8_universal_os7_resolver"
     private val SAFE_TABLE_NAME = Regex("[A-Za-z0-9_]+")
 
     @Volatile
     private var cacheInstanceRef: WeakReference<Any>? = null
 
+    @Volatile
+    private var symbolsRef: LauncherSymbols? = null
+
     private val receiverRegistered = AtomicBoolean(false)
     private val coldStartSyncInFlight = AtomicBoolean(false)
+
     @Volatile
     private var pendingColdStartSync = true
+
     @Volatile
     private var dbSyncComplete = false
 
@@ -41,12 +48,13 @@ object LauncherCacheHooks {
         Thread(runnable, "OGIcons-CacheRefresh").apply { isDaemon = true }
     }
 
-    fun install(lpparam: XC_LoadPackage.LoadPackageParam) {
+    fun install(lpparam: XC_LoadPackage.LoadPackageParam, symbols: LauncherSymbols? = null) {
         val cl = lpparam.classLoader
+        symbolsRef = symbols
 
         hookEarlyAppLifecycle(cl)
         hookIconManagerInit(cl)
-        hookIconCache(cl)
+        hookIconCache(cl, symbols)
     }
 
     private fun hookEarlyAppLifecycle(cl: ClassLoader) {
@@ -110,10 +118,10 @@ object LauncherCacheHooks {
         }
     }
 
-    private fun hookIconCache(cl: ClassLoader) {
-        val cacheClass = XposedHelpers.findClassIfExists(CACHE_CLASS, cl)
+    private fun hookIconCache(cl: ClassLoader, symbols: LauncherSymbols?) {
+        val cacheClass = symbols?.iconCacheClass
         if (cacheClass == null) {
-            XposedBridge.log("$TAG: $CACHE_CLASS not found in com.bbk.launcher2")
+            XposedBridge.log("$TAG: IconCache class not resolved in com.bbk.launcher2")
             return
         }
 
@@ -132,58 +140,54 @@ object LauncherCacheHooks {
                 }
             )
         } catch (t: Throwable) {
-            XposedBridge.log("$TAG: hook $CACHE_CLASS constructors failed: ${t.message}")
+            XposedBridge.log("$TAG: hook IconCache constructors failed: ${t.message}")
         }
 
-        try {
-            XposedHelpers.findAndHookMethod(
-                cacheClass,
-                "X",
-                object : XC_MethodHook() {
-                    override fun afterHookedMethod(param: MethodHookParam) {
-                        val instance = param.result ?: return
-                        cacheInstanceRef = WeakReference(instance)
-                        val ctx = resolveContext(instance)
-                        if (ctx != null) {
-                            onLauncherContextAvailable(ctx, cl)
+        symbols.iconCacheGetInstanceMethod?.let { getInstMethod ->
+            try {
+                XposedBridge.hookMethod(
+                    getInstMethod,
+                    object : XC_MethodHook() {
+                        override fun afterHookedMethod(param: MethodHookParam) {
+                            val instance = param.result ?: return
+                            cacheInstanceRef = WeakReference(instance)
+                            val ctx = resolveContext(instance)
+                            if (ctx != null) {
+                                onLauncherContextAvailable(ctx, cl)
+                            }
                         }
                     }
-                }
-            )
-        } catch (t: Throwable) {
-            XposedBridge.log("$TAG: hook $CACHE_CLASS.X() failed: ${t.message}")
+                )
+            } catch (t: Throwable) {
+                XposedBridge.log("$TAG: hook IconCache.getInstance failed: ${t.message}")
+            }
         }
 
-        try {
-            XposedHelpers.findAndHookMethod(
-                cacheClass,
-                "w",
-                Boolean::class.javaPrimitiveType!!,
-                object : XC_MethodHook() {
-                    override fun beforeHookedMethod(param: MethodHookParam) {
-                        val instance = param.thisObject ?: return
-                        cacheInstanceRef = WeakReference(instance)
-                        val ctx = resolveContext(instance)
-                        if (ctx != null) {
-                            onLauncherContextAvailable(ctx, cl)
+        symbols.iconCacheClearMemoryMethod?.let { clearMemMethod ->
+            try {
+                XposedBridge.hookMethod(
+                    clearMemMethod,
+                    object : XC_MethodHook() {
+                        override fun beforeHookedMethod(param: MethodHookParam) {
+                            val instance = param.thisObject ?: return
+                            cacheInstanceRef = WeakReference(instance)
+                            val ctx = resolveContext(instance)
+                            if (ctx != null) {
+                                onLauncherContextAvailable(ctx, cl)
+                            }
                         }
                     }
-                }
-            )
-        } catch (t: Throwable) {
-            XposedBridge.log("$TAG: hook $CACHE_CLASS.w(boolean) failed: ${t.message}")
+                )
+            } catch (t: Throwable) {
+                XposedBridge.log("$TAG: hook IconCache.clearMemory failed: ${t.message}")
+            }
         }
 
         // Prevent stale cached icon BLOBs from launcher.db if config changed before first DB clear finishes
-        val iconKeyClass = XposedHelpers.findClassIfExists("u6.a", cl)
-        val cacheEntryClass = XposedHelpers.findClassIfExists("i6.a", cl)
-        if (iconKeyClass != null && cacheEntryClass != null) {
+        symbols.iconCacheGetBlobMethod?.let { getBlobMethod ->
             try {
-                XposedHelpers.findAndHookMethod(
-                    cacheClass,
-                    "w0",
-                    iconKeyClass,
-                    cacheEntryClass,
+                XposedBridge.hookMethod(
+                    getBlobMethod,
                     object : XC_MethodHook() {
                         override fun beforeHookedMethod(param: MethodHookParam) {
                             val instance = param.thisObject
@@ -205,7 +209,7 @@ object LauncherCacheHooks {
                     }
                 )
             } catch (t: Throwable) {
-                XposedBridge.log("$TAG: hook $CACHE_CLASS.w0 failed: ${t.message}")
+                XposedBridge.log("$TAG: hook IconCache.getBlob failed: ${t.message}")
             }
         }
     }
@@ -218,7 +222,7 @@ object LauncherCacheHooks {
 
     private fun resolveContext(cacheInstance: Any): Context? {
         return try {
-            (XposedHelpers.getObjectField(cacheInstance, "d") as? Context)
+            (symbolsRef?.iconCacheContextField?.get(cacheInstance) as? Context)
                 ?: AndroidAppHelper.currentApplication()
         } catch (_: Throwable) {
             AndroidAppHelper.currentApplication()
@@ -267,7 +271,7 @@ object LauncherCacheHooks {
                     pendingColdStartSync = false
                     dbSyncComplete = true
                 } else {
-                    val dbCleared = clearMemoryAndDbCaches(cl)
+                    val dbCleared = clearMemoryAndDbCaches(appCtx, cl)
                     if (dbCleared) {
                         prefs.edit().putString(KEY_LAST_CONFIG_SIG, sig).apply()
                         pendingColdStartSync = false
@@ -284,8 +288,9 @@ object LauncherCacheHooks {
 
     private fun buildConfigSignature(config: ModuleConfig): String {
         val excluded = config.excludedPackages.sorted().joinToString(",")
-        return "$RENDERER_SIG_VERSION|${config.enabled}|${config.mode.name}|${config.palettePreset.name}|" +
-            "${config.liquidGlassTint.name}|${config.customBackColor}|${config.customForeColor}|$excluded"
+        return "$RENDERER_SIG_VERSION|${config.refreshNonce}|${config.enabled}|${config.mode.name}|" +
+            "${config.palettePreset.name}|${config.liquidGlassTint.name}|" +
+            "${config.customBackColor}|${config.customForeColor}|$excluded"
     }
 
     private fun triggerInProcessRefresh(appContext: Context, cl: ClassLoader) {
@@ -297,7 +302,7 @@ object LauncherCacheHooks {
                 IconBitmapHooks.clearDynamicClockCache(cl)
                 reInitFrameworkIconRedrawManger(appContext, cl)
                 reInitAarIconRedrawManagers(cl)
-                val dbCleared = clearMemoryAndDbCaches(cl)
+                val dbCleared = clearMemoryAndDbCaches(appContext, cl)
 
                 val config = ConfigReader.getSnapshot(appContext)
                 if (dbCleared) {
@@ -341,12 +346,11 @@ object LauncherCacheHooks {
         ) ?: return
 
         val targets = LinkedHashSet<Any>()
-        try {
-            val flClass = XposedHelpers.findClassIfExists("f4.l", cl)
-            if (flClass != null) {
-                XposedHelpers.getStaticObjectField(flClass, "c")?.let { targets.add(it) }
+        for (holderField in symbolsRef?.aarHolderFields.orEmpty()) {
+            try {
+                holderField.get(null)?.let { targets.add(it) }
+            } catch (_: Throwable) {
             }
-        } catch (_: Throwable) {
         }
         try {
             val imClass = XposedHelpers.findClassIfExists(
@@ -361,13 +365,6 @@ object LauncherCacheHooks {
                         "mExploreExquisiteHotseatIconRedrawManager"
                     )?.let { targets.add(it) }
                 }
-            }
-        } catch (_: Throwable) {
-        }
-        try {
-            val n1aClass = XposedHelpers.findClassIfExists("n1.a", cl)
-            if (n1aClass != null) {
-                XposedHelpers.getStaticObjectField(n1aClass, "e")?.let { targets.add(it) }
             }
         } catch (_: Throwable) {
         }
@@ -403,104 +400,153 @@ object LauncherCacheHooks {
         XposedHelpers.callMethod(mgr, "init")
     }
 
-    private fun clearMemoryAndDbCaches(cl: ClassLoader): Boolean {
+    private fun clearMemoryAndDbCaches(appCtx: Context, cl: ClassLoader): Boolean {
+        val symbols = symbolsRef
         var cacheObj = cacheInstanceRef?.get()
-        if (cacheObj == null) {
-            val cacheClass = XposedHelpers.findClassIfExists(CACHE_CLASS, cl)
-            if (cacheClass != null) {
-                cacheObj = try {
-                    XposedHelpers.callStaticMethod(cacheClass, "X")
-                } catch (_: Throwable) {
-                    null
-                } ?: try {
-                    XposedHelpers.getStaticObjectField(cacheClass, "l")
-                } catch (_: Throwable) {
-                    null
-                }
+        if (cacheObj == null && symbols != null) {
+            cacheObj = try {
+                symbols.iconCacheGetInstanceMethod?.invoke(null)
+            } catch (_: Throwable) {
+                null
+            } ?: try {
+                symbols.iconCacheStaticField?.get(null)
+            } catch (_: Throwable) {
+                null
             }
         }
 
         if (cacheObj != null) {
             try {
-                XposedHelpers.callMethod(cacheObj, "w", true)
+                symbols?.iconCacheClearMemoryMethod?.invoke(cacheObj, true)
             } catch (t: Throwable) {
-                XposedBridge.log("$TAG: $CACHE_CLASS.w(true) failed: ${t.message}")
+                XposedBridge.log("$TAG: IconCache.clearMemory(true) failed: ${t.message}")
             }
             try {
-                XposedHelpers.callMethod(cacheObj, "C")
+                symbols?.iconCacheClearDbMethod?.invoke(cacheObj)
             } catch (t: Throwable) {
-                XposedBridge.log("$TAG: $CACHE_CLASS.C() failed: ${t.message}")
+                XposedBridge.log("$TAG: IconCache.clearDb() failed: ${t.message}")
             }
         }
         IconBitmapHooks.clearDynamicClockCache(cl)
 
-        return clearLauncherDbIconBlobs(cl)
+        return clearLauncherDbIconBlobs(appCtx)
     }
 
-    private fun clearLauncherDbIconBlobs(cl: ClassLoader): Boolean {
-        return try {
-            val f4dClass = XposedHelpers.findClassIfExists("f4.d", cl) ?: return false
-            val env = XposedHelpers.callStaticMethod(f4dClass, "r") ?: return false
-            val providerReady = (XposedHelpers.callMethod(env, "W1") as? Boolean) ?: false
-            if (!providerReady) return false
-
-            val tables = LinkedHashSet<String>()
-            (XposedHelpers.callMethod(env, "R5") as? Iterable<*>)?.forEach { entry ->
-                if (entry is String && SAFE_TABLE_NAME.matches(entry)) {
-                    tables.add(entry)
-                }
+    /**
+     * Opens Launcher's own `launcher.db` directly inside the `com.bbk.launcher2` process via
+     * standard `android.database.sqlite.SQLiteDatabase`, clearing all `location_*` icon BLOBs
+     * without relying on obfuscated SQL helpers or an external `sqlite3` binary.
+     */
+    private fun clearLauncherDbIconBlobs(appCtx: Context): Boolean {
+        val candidates = LinkedHashMap<String, File>()
+        fun addCandidate(file: File?) {
+            if (file == null || !file.exists() || !file.canWrite()) return
+            val key = try {
+                file.canonicalPath
+            } catch (_: Throwable) {
+                file.absolutePath
             }
-            (XposedHelpers.callMethod(env, "Gb") as? String)?.let { primary ->
-                if (SAFE_TABLE_NAME.matches(primary)) {
-                    tables.add(primary)
-                }
-            }
-
-            for (table in tables) {
-                try {
-                    XposedHelpers.callMethod(
-                        env,
-                        "U3",
-                        "UPDATE $table SET icon = NULL WHERE itemType = 0 OR itemType = 30 OR itemType = 31"
-                    )
-                } catch (t: Throwable) {
-                    XposedBridge.log("$TAG: clear DB icon BLOBs on $table failed: ${t.message}")
-                }
-            }
-            true
-        } catch (t: Throwable) {
-            XposedBridge.log("$TAG: clearLauncherDbIconBlobs failed: ${t.message}")
-            false
+            candidates[key] = file
         }
+
+        try {
+            addCandidate(appCtx.createDeviceProtectedStorageContext().getDatabasePath("launcher.db"))
+        } catch (_: Throwable) {
+        }
+        try {
+            addCandidate(appCtx.getDatabasePath("launcher.db"))
+        } catch (_: Throwable) {
+        }
+
+        if (candidates.isEmpty()) {
+            return false
+        }
+
+        var clearedAny = false
+        for (dbFile in candidates.values) {
+            var db: SQLiteDatabase? = null
+            try {
+                db = SQLiteDatabase.openDatabase(
+                    dbFile.path,
+                    null,
+                    SQLiteDatabase.OPEN_READWRITE
+                )
+                try {
+                    db.rawQuery("PRAGMA busy_timeout=2000;", null)?.close()
+                } catch (_: Throwable) {
+                }
+
+                val tablesWithIcon = LinkedHashSet<String>()
+                db.rawQuery(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'location_%';",
+                    null
+                ).use { cursor ->
+                    while (cursor.moveToNext()) {
+                        val name = cursor.getString(0)
+                        if (!name.isNullOrBlank() && SAFE_TABLE_NAME.matches(name)) {
+                            var hasIconCol = false
+                            db.rawQuery("PRAGMA table_info(\"$name\");", null).use { colCursor ->
+                                while (colCursor.moveToNext()) {
+                                    if ("icon".equals(colCursor.getString(1), ignoreCase = true)) {
+                                        hasIconCol = true
+                                        break
+                                    }
+                                }
+                            }
+                            if (hasIconCol) {
+                                tablesWithIcon.add(name)
+                            }
+                        }
+                    }
+                }
+
+                if (tablesWithIcon.isNotEmpty()) {
+                    db.beginTransactionNonExclusive()
+                    try {
+                        for (table in tablesWithIcon) {
+                            db.execSQL("UPDATE \"$table\" SET icon = NULL WHERE icon IS NOT NULL")
+                        }
+                        db.setTransactionSuccessful()
+                    } finally {
+                        db.endTransaction()
+                    }
+                }
+                clearedAny = true
+            } catch (t: Throwable) {
+                XposedBridge.log("$TAG: direct SQLiteDatabase clear on ${dbFile.path} failed: ${t.message}")
+            } finally {
+                try {
+                    db?.close()
+                } catch (_: Throwable) {
+                }
+            }
+        }
+        return clearedAny
     }
 
-    private fun triggerWorkspaceReload(appContext: Context, cl: ClassLoader) {
-        try {
-            val moodCubeClass = XposedHelpers.findClassIfExists("u9.h", cl)
-            if (moodCubeClass != null) {
-                val mgr = XposedHelpers.callStaticMethod(moodCubeClass, "R1")
+    private fun triggerWorkspaceReload(appContext: Context, @Suppress("UNUSED_PARAMETER") cl: ClassLoader) {
+        val symbols = symbolsRef
+        if (symbols?.moodCubeGetInstanceMethod != null && symbols.moodCubeReloadMethod != null) {
+            try {
+                val mgr = symbols.moodCubeGetInstanceMethod.invoke(null)
                 if (mgr != null) {
-                    XposedHelpers.callMethod(mgr, "m", true, true, "GlobalIcons")
+                    symbols.moodCubeReloadMethod.invoke(mgr, true, true, "GlobalIcons")
                     return
                 }
+            } catch (t: Throwable) {
+                XposedBridge.log("$TAG: MoodCube workspace reload failed, falling back: ${t.message}")
             }
-        } catch (t: Throwable) {
-            XposedBridge.log("$TAG: u9.h.m workspace reload failed, falling back: ${t.message}")
         }
 
-        try {
-            val loadMgrClass = XposedHelpers.findClassIfExists(
-                "com.bbk.launcher2.data.loading.LauncherLoadManager",
-                cl
-            )
-            if (loadMgrClass != null) {
-                val loadMgr = XposedHelpers.callStaticMethod(loadMgrClass, "n1", appContext)
+        if (symbols?.launcherLoadMgrGetInstanceMethod != null && symbols.launcherLoadMgrReloadMethod != null) {
+            try {
+                val loadMgr = symbols.launcherLoadMgrGetInstanceMethod.invoke(null, appContext)
                 if (loadMgr != null) {
-                    XposedHelpers.callMethod(loadMgr, "R1", "GlobalIcons")
+                    symbols.launcherLoadMgrReloadMethod.invoke(loadMgr, "GlobalIcons")
                 }
+            } catch (t: Throwable) {
+                XposedBridge.log("$TAG: LauncherLoadManager reload failed: ${t.message}")
             }
-        } catch (t: Throwable) {
-            XposedBridge.log("$TAG: LauncherLoadManager.R1 reload failed: ${t.message}")
         }
     }
 }

@@ -22,13 +22,24 @@ class GlobalIconsEntry : IXposedHookLoadPackage {
 
         ConfigReader.init()
         DarkModeHooks.install(lpparam)
-        IconBitmapHooks.install(lpparam)
 
         if (packageName == LAUNCHER_PACKAGE) {
-            LiquidGlassViewHooks.install(lpparam)
-            LauncherCacheHooks.install(lpparam)
-        } else if (packageName == SYSTEMUI_PACKAGE) {
-            WallpaperBlurHooks.install(lpparam)
+            val symbols = LauncherSymbolResolver.resolve(lpparam)
+            val hwGlass = LiquidGlassViewHooks.isHardwareLiquidGlassSupported()
+            IconBitmapHooks.install(lpparam, symbols)
+            LiquidGlassViewHooks.install(lpparam, symbols)
+            LauncherCacheHooks.install(lpparam, symbols)
+            val cfg = ConfigReader.snapshot
+            XposedBridge.log(
+                "$TAG: [UniversalCompat] pkg=$packageName ${symbols.summaryString()} " +
+                    "hwGlass=$hwGlass prefsReadable=${ConfigReader.isPrefsReadable()} " +
+                    "mode=${cfg.mode} enabled=${cfg.enabled}"
+            )
+        } else {
+            IconBitmapHooks.install(lpparam, null)
+            if (packageName == SYSTEMUI_PACKAGE) {
+                WallpaperBlurHooks.install(lpparam)
+            }
         }
     }
 

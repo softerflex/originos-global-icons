@@ -84,6 +84,9 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (XposedStatus.isModuleActive()) {
+            ConfigRepository.ensureWorldReadableSynced(this)
+        }
         reloadAndRender()
     }
 

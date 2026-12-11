@@ -13,6 +13,7 @@ object PrefsKeys {
     const val KEY_EXCLUDED_PACKAGES = "excluded_packages"
     const val KEY_HOME_WALLPAPER_BLUR_ENABLED = "home_wallpaper_blur_enabled"
     const val KEY_HOME_WALLPAPER_BLUR_INTENSITY = "home_wallpaper_blur_intensity"
+    const val KEY_REFRESH_NONCE = "refresh_nonce"
     const val KEY_CONFIG_VERSION = "config_version"
 
     const val ACTION_CONFIG_CHANGED = "io.github.originos.globalicons.ACTION_CONFIG_CHANGED"

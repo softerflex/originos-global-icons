@@ -76,7 +76,7 @@ object WallpaperBlurHooks {
 
         if (imageWallpaperClass != null) {
             try {
-                XposedHelpers.findAndHookMethod(
+                XposedBridge.hookAllMethods(
                     imageWallpaperClass,
                     "onCreate",
                     object : XC_MethodHook() {
@@ -94,10 +94,9 @@ object WallpaperBlurHooks {
         }
 
         try {
-            XposedHelpers.findAndHookMethod(
+            XposedBridge.hookAllMethods(
                 canvasEngineClass,
                 "onCreate",
-                SurfaceHolder::class.java,
                 object : XC_MethodHook() {
                     override fun afterHookedMethod(param: MethodHookParam) {
                         val engine = param.thisObject ?: return
@@ -111,7 +110,7 @@ object WallpaperBlurHooks {
         }
 
         try {
-            XposedHelpers.findAndHookMethod(
+            XposedBridge.hookAllMethods(
                 canvasEngineClass,
                 "onDestroy",
                 object : XC_MethodHook() {
@@ -129,13 +128,15 @@ object WallpaperBlurHooks {
         }
 
         try {
-            XposedHelpers.findAndHookMethod(
+            XposedBridge.hookAllMethods(
                 canvasEngineClass,
                 "drawFrameOnCanvas",
-                Bitmap::class.java,
                 object : XC_MethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
                         val engine = param.thisObject ?: return
+                        val bmpIdx = param.args.indexOfFirst { it is Bitmap }
+                        if (bmpIdx < 0) return
+
                         activeEngines.add(engine)
                         val ctx = resolveEngineContext(engine)
                         if (ctx != null) {
@@ -148,7 +149,7 @@ object WallpaperBlurHooks {
                             return
                         }
 
-                        val srcBitmap = param.args[0] as? Bitmap ?: return
+                        val srcBitmap = param.args[bmpIdx] as? Bitmap ?: return
                         if (srcBitmap.isRecycled) return
 
                         // Refresh cached sharp preview copy whenever SystemUI draws a genuine full-res bitmap
@@ -180,7 +181,7 @@ object WallpaperBlurHooks {
                         val blurred = buildBlurredWallpaperBitmap(srcBitmap, sigmaPx, displayMinDim)
                         if (blurred != null) {
                             param.setObjectExtra(EXTRA_TEMP_BLUR_BITMAP, blurred)
-                            param.args[0] = blurred
+                            param.args[bmpIdx] = blurred
                             val dt = SystemClock.uptimeMillis() - t0
                             Log.i(
                                 TAG,

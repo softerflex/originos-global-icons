@@ -4,6 +4,7 @@ import android.app.AndroidAppHelper
 import android.content.ComponentName
 import android.content.Context
 import android.content.pm.ApplicationInfo
+import android.content.res.Resources
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
@@ -25,8 +26,10 @@ import io.github.originos.globalicons.render.LiquidGlassColors
 import io.github.originos.globalicons.render.PaletteResolver
 import io.github.originos.globalicons.render.RenderAction
 import io.github.originos.globalicons.render.RenderDecision
+import io.github.originos.globalicons.xposed.LauncherSymbolResolver.LauncherSymbols
 import java.lang.reflect.Field
 import java.lang.reflect.Method
+import java.lang.reflect.Modifier
 import java.util.Collections
 import java.util.WeakHashMap
 import java.util.concurrent.ConcurrentHashMap
@@ -87,23 +90,31 @@ object IconBitmapHooks {
     private var isLauncherProcess = false
 
     @Volatile
+    private var symbolsRef: LauncherSymbols? = null
+
+    @Volatile
     private var dynamicReflectionResolved = false
     private var createDynamicIconMethod: Method? = null
     private var dynamicGetIconMethod: Method? = null
     private var calendarComp: ComponentName? = null
     private var clockComp: ComponentName? = null
 
-    fun install(lpparam: XC_LoadPackage.LoadPackageParam) {
+    private fun shouldIncludeStaticGlassPlate(): Boolean {
+        return !isLauncherProcess || !LiquidGlassViewHooks.isHardwareLiquidGlassSupported()
+    }
+
+    fun install(lpparam: XC_LoadPackage.LoadPackageParam, symbols: LauncherSymbols? = null) {
         val cl = lpparam.classLoader
         isLauncherProcess = (lpparam.packageName == LAUNCHER_PACKAGE)
+        symbolsRef = symbols
         hookIconRedrawManger(cl)
 
         if (isLauncherProcess) {
             hookLauncherAarRedrawManager(cl)
-            hookLauncherTfColors(cl)
+            hookLauncherTfColors(symbols)
             hookLauncherHotseat(cl)
-            hookLauncherMorphIcons(cl)
-            hookLauncherDynamicClock(cl)
+            hookLauncherMorphIcons(cl, symbols)
+            hookLauncherDynamicClock(cl, symbols)
         }
     }
 
@@ -114,26 +125,22 @@ object IconBitmapHooks {
             return
         }
 
-        // Core 6-arg createIconBitmap hook
+        // Core createIconBitmap overloads (Context, Drawable, pkg, activity, addBorder[, features, ...])
         try {
-            XposedHelpers.findAndHookMethod(
+            XposedBridge.hookAllMethods(
                 irmClass,
                 "createIconBitmap",
-                Context::class.java,
-                Drawable::class.java,
-                String::class.java,
-                String::class.java,
-                Boolean::class.javaPrimitiveType!!,
-                Int::class.javaPrimitiveType!!,
                 object : XC_MethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
                         if (IN_HOOK.get() == true) return
+                        if (param.args.size < 4) return
 
                         val context = param.args[0] as? Context ?: return
+                        val srcDrawable = param.args[1] as? Drawable ?: return
                         val packageName = param.args[2] as? String ?: return
                         val activityName = param.args[3] as? String
-                        val addBorder = (param.args[4] as? Boolean) ?: true
-                        val features = (param.args[5] as? Int) ?: RenderDecision.FEATURE_CUT_RADIUS
+                        val addBorder = (param.args.getOrNull(4) as? Boolean) ?: true
+                        val features = (param.args.getOrNull(5) as? Int) ?: RenderDecision.FEATURE_CUT_RADIUS
 
                         val config = ConfigReader.getSnapshot(context)
                         if (!config.enabled || packageName.isEmpty() || config.isPackageExcluded(packageName)) {
@@ -141,7 +148,6 @@ object IconBitmapHooks {
                             return
                         }
 
-                        val srcDrawable = param.args[1] as? Drawable ?: return
                         val irm = param.thisObject ?: return
                         val lightCtx = LightContextHelper.pinLight(context)
                         val isSystem = isSystemPackage(lightCtx, packageName)
@@ -188,24 +194,19 @@ object IconBitmapHooks {
             XposedBridge.log("$TAG: hook IconRedrawManger.createIconBitmap failed: ${t.message}")
         }
 
-        // Secondary hook for getRectIconByMask in FULL_MONOCHROME (or 3P in HYBRID)
+        // Secondary hook for getRectIconByMask in FULL_MONOCHROME / LIQUID_GLASS (or 3P in HYBRID)
         try {
-            XposedHelpers.findAndHookMethod(
+            XposedBridge.hookAllMethods(
                 irmClass,
                 "getRectIconByMask",
-                Context::class.java,
-                Int::class.javaPrimitiveType!!,
-                String::class.java,
-                String::class.java,
-                Int::class.javaPrimitiveType!!,
-                Int::class.javaPrimitiveType!!,
                 object : XC_MethodHook() {
                     override fun afterHookedMethod(param: MethodHookParam) {
                         if (IN_HOOK.get() == true) return
                         val resultBitmap = param.result as? Bitmap ?: return
                         if (renderedBitmaps.contains(resultBitmap)) return
-                        val context = param.args[0] as? Context ?: return
-                        val packageName = param.args[2] as? String ?: return
+                        val context = param.args.firstOrNull() as? Context ?: return
+                        val firstStrIdx = (1 until param.args.size).firstOrNull { param.args[it] is String } ?: return
+                        val packageName = param.args[firstStrIdx] as? String ?: return
 
                         val config = ConfigReader.getSnapshot(context)
                         if (!config.enabled || packageName.isEmpty() || config.isPackageExcluded(packageName)) {
@@ -215,7 +216,7 @@ object IconBitmapHooks {
                         val irm = param.thisObject ?: return
                         val lightCtx = LightContextHelper.pinLight(context)
 
-                        val activityName = param.args[3] as? String
+                        val activityName = param.args.getOrNull(firstStrIdx + 1) as? String
                         if (config.mode == IconMode.HYBRID) {
                             val isSystem = isSystemPackage(lightCtx, packageName)
                             if (isSystem) return
@@ -224,8 +225,10 @@ object IconBitmapHooks {
                         }
 
                         val palette = resolvePalette(irm, lightCtx, config)
+                        val includeStaticPlate = shouldIncludeStaticGlassPlate()
                         if (isLauncherProcess && packageName == "com.android.BBKClock" &&
-                            (config.mode == IconMode.LIQUID_GLASS || config.mode == IconMode.FULL_MONOCHROME)
+                            (config.mode == IconMode.FULL_MONOCHROME ||
+                                (config.mode == IconMode.LIQUID_GLASS && !includeStaticPlate))
                         ) {
                             val holder = resolveIrmReflection(irm.javaClass)
                             val firstTemplate = readTemplates(holder, irm)?.firstOrNull()
@@ -251,7 +254,6 @@ object IconBitmapHooks {
                         }
                         if (config.mode == IconMode.LIQUID_GLASS) {
                             val glassColors = resolveLiquidGlassColors(irm, lightCtx, config)
-                            val includeStaticPlate = !isLauncherProcess
                             if (!RenderDecision.isDynamicCalendarOrClockPackage(packageName)) {
                                 val holder = resolveIrmReflection(irm.javaClass)
                                 val firstTemplate = readTemplates(holder, irm)?.firstOrNull()
@@ -371,23 +373,26 @@ object IconBitmapHooks {
             return
         }
 
-        // 1) createIconBitmap(Context, Drawable, String, String, boolean)
+        // 1) createIconBitmap overloads (Drawable-based 5-arg+ and String-based 6/7-arg;
+        //    11/12-arg String overloads delegate to createSimpleStyleIcon below).
         try {
-            XposedHelpers.findAndHookMethod(
+            XposedBridge.hookAllMethods(
                 aarClass,
                 "createIconBitmap",
-                Context::class.java,
-                Drawable::class.java,
-                String::class.java,
-                String::class.java,
-                Boolean::class.javaPrimitiveType!!,
                 object : XC_MethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
                         if (IN_HOOK.get() == true) return
-                        val context = param.args[0] as? Context ?: return
-                        val packageName = param.args[2] as? String ?: return
-                        val activityName = param.args[3] as? String
-                        val addBorder = (param.args[4] as? Boolean) ?: true
+                        val args = param.args
+                        if (args.size < 4) return
+                        val context = args[0] as? Context ?: return
+
+                        val isDrawableBranch = args[1] is Drawable
+                        val isShortStringBranch = !isDrawableBranch && args.size in 5..8 && args[1] is String
+                        if (!isDrawableBranch && !isShortStringBranch) return
+
+                        val packageName = (if (isDrawableBranch) args.getOrNull(2) else args.getOrNull(1)) as? String ?: return
+                        val activityName = (if (isDrawableBranch) args.getOrNull(3) else args.getOrNull(2)) as? String
+                        val addBorder = (if (isDrawableBranch) args.getOrNull(4) else args.getOrNull(3)) as? Boolean ?: true
 
                         val config = ConfigReader.getSnapshot(context)
                         if (!config.enabled || packageName.isEmpty() || config.isPackageExcluded(packageName)) {
@@ -395,7 +400,7 @@ object IconBitmapHooks {
                             return
                         }
 
-                        val srcDrawable = param.args[1] as? Drawable ?: return
+                        val srcDrawable = if (isDrawableBranch) args[1] as? Drawable else null
                         val irm = param.thisObject ?: return
                         val lightCtx = LightContextHelper.pinLight(context)
                         val action = decideAarAction(irm, lightCtx, config, packageName, activityName)
@@ -407,7 +412,9 @@ object IconBitmapHooks {
                         val rendered = renderForAction(
                             irm = irm,
                             lightCtx = lightCtx,
-                            srcDrawableProvider = { srcDrawable },
+                            srcDrawableProvider = {
+                                srcDrawable ?: resolveAppDrawable(lightCtx, packageName, activityName)
+                            },
                             packageName = packageName,
                             activityName = activityName,
                             config = config,
@@ -426,98 +433,28 @@ object IconBitmapHooks {
                 }
             )
         } catch (t: Throwable) {
-            XposedBridge.log("$TAG: hook IconRedrawManager.createIconBitmap(5) failed: ${t.message}")
+            XposedBridge.log("$TAG: hook IconRedrawManager.createIconBitmap failed: ${t.message}")
         }
 
-        // 2) createIconBitmap(Context, String, String, boolean, int, int, boolean) (6-arg delegates here)
+        // 2) createSimpleStyleIcon overloads (all createSimpleStyleIcon & 11/12-arg createIconBitmap delegate here)
         try {
-            XposedHelpers.findAndHookMethod(
-                aarClass,
-                "createIconBitmap",
-                Context::class.java,
-                String::class.java,
-                String::class.java,
-                Boolean::class.javaPrimitiveType!!,
-                Int::class.javaPrimitiveType!!,
-                Int::class.javaPrimitiveType!!,
-                Boolean::class.javaPrimitiveType!!,
-                object : XC_MethodHook() {
-                    override fun beforeHookedMethod(param: MethodHookParam) {
-                        if (IN_HOOK.get() == true) return
-                        val context = param.args[0] as? Context ?: return
-                        val packageName = param.args[1] as? String ?: return
-                        val activityName = param.args[2] as? String
-                        val addBorder = (param.args[3] as? Boolean) ?: true
-
-                        val config = ConfigReader.getSnapshot(context)
-                        if (!config.enabled || packageName.isEmpty() || config.isPackageExcluded(packageName)) {
-                            enterSuppressTf(param)
-                            return
-                        }
-
-                        val irm = param.thisObject ?: return
-                        val lightCtx = LightContextHelper.pinLight(context)
-                        val action = decideAarAction(irm, lightCtx, config, packageName, activityName)
-                        if (action == RenderAction.PASS_THROUGH) {
-                            enterSuppressTf(param)
-                            return
-                        }
-
-                        val rendered = renderForAction(
-                            irm = irm,
-                            lightCtx = lightCtx,
-                            srcDrawableProvider = { resolveAppDrawable(lightCtx, packageName, activityName) },
-                            packageName = packageName,
-                            activityName = activityName,
-                            config = config,
-                            action = action,
-                            addBorder = addBorder
-                        )
-                        if (rendered != null) {
-                            markRendered(rendered)
-                            param.result = rendered
-                        }
-                    }
-
-                    override fun afterHookedMethod(param: MethodHookParam) {
-                        exitSuppressTf(param)
-                    }
-                }
-            )
-        } catch (t: Throwable) {
-            XposedBridge.log("$TAG: hook IconRedrawManager.createIconBitmap(7) failed: ${t.message}")
-        }
-
-        // 3) createSimpleStyleIcon(Context, String, String, boolean, int, int, boolean, int, int, boolean, boolean, boolean)
-        // (11-arg createSimpleStyleIcon and 11-arg / 12-arg createIconBitmap all delegate here)
-        try {
-            XposedHelpers.findAndHookMethod(
+            XposedBridge.hookAllMethods(
                 aarClass,
                 "createSimpleStyleIcon",
-                Context::class.java,
-                String::class.java,
-                String::class.java,
-                Boolean::class.javaPrimitiveType!!,
-                Int::class.javaPrimitiveType!!,
-                Int::class.javaPrimitiveType!!,
-                Boolean::class.javaPrimitiveType!!,
-                Int::class.javaPrimitiveType!!,
-                Int::class.javaPrimitiveType!!,
-                Boolean::class.javaPrimitiveType!!,
-                Boolean::class.javaPrimitiveType!!,
-                Boolean::class.javaPrimitiveType!!,
                 object : XC_MethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
                         if (IN_HOOK.get() == true) return
-                        val context = param.args[0] as? Context ?: return
-                        val packageName = param.args[1] as? String ?: return
-                        val activityName = param.args[2] as? String
-                        val addBorder = (param.args[3] as? Boolean) ?: true
-                        val spanX = (param.args[4] as? Int) ?: 1
-                        val spanY = (param.args[5] as? Int) ?: 1
-                        val isSingle = (param.args[6] as? Boolean) ?: false
-                        val weatherType = (param.args[7] as? Int) ?: -1
-                        val useSingleSuffix = (param.args[9] as? Boolean) ?: false
+                        val args = param.args
+                        if (args.size < 10) return
+                        val context = args[0] as? Context ?: return
+                        val packageName = args[1] as? String ?: return
+                        val activityName = args.getOrNull(2) as? String
+                        val addBorder = (args.getOrNull(3) as? Boolean) ?: true
+                        val spanX = (args.getOrNull(4) as? Int) ?: 1
+                        val spanY = (args.getOrNull(5) as? Int) ?: 1
+                        val isSingle = (args.getOrNull(6) as? Boolean) ?: false
+                        val weatherType = (args.getOrNull(7) as? Int) ?: -1
+                        val useSingleSuffix = (args.getOrNull(9) as? Boolean) ?: false
                         val irm = param.thisObject ?: return
 
                         val config = ConfigReader.getSnapshot(context)
@@ -554,7 +491,7 @@ object IconBitmapHooks {
                                     weatherType = weatherType,
                                     useSingleSuffix = useSingleSuffix,
                                     maskBitmap = null,
-                                    includeStaticPlate = !isLauncherProcess
+                                    includeStaticPlate = shouldIncludeStaticGlassPlate()
                                 )
                                 if (renderedGlassSpan != null) {
                                     markRendered(renderedGlassSpan)
@@ -620,7 +557,7 @@ object IconBitmapHooks {
                             if (pending == RenderAction.PASS_THROUGH) return
                             val resultBitmap = param.result as? Bitmap ?: return
                             if (renderedBitmaps.contains(resultBitmap)) return
-                            val context = param.args[0] as? Context ?: return
+                            val context = param.args.firstOrNull() as? Context ?: return
                             val irm = param.thisObject ?: return
                             val config = ConfigReader.getSnapshot(context)
                             if (!config.enabled) return
@@ -630,7 +567,7 @@ object IconBitmapHooks {
                                 LiquidGlassRenderer.recolorMaskedBitmapToLiquidGlass(
                                     src = resultBitmap,
                                     glassColors = glassColors,
-                                    includeStaticGlassPlate = !isLauncherProcess
+                                    includeStaticGlassPlate = shouldIncludeStaticGlassPlate()
                                 )
                             } else {
                                 val palette = resolvePalette(irm, lightCtx, config)
@@ -645,30 +582,22 @@ object IconBitmapHooks {
                 }
             )
         } catch (t: Throwable) {
-            XposedBridge.log("$TAG: hook IconRedrawManager.createSimpleStyleIcon(12) failed: ${t.message}")
+            XposedBridge.log("$TAG: hook IconRedrawManager.createSimpleStyleIcon failed: ${t.message}")
         }
 
-        // 4) createClockIconBitmap(Context, String, String, boolean, int, int, String, int, boolean, boolean)
+        // 3) createClockIconBitmap overloads
         try {
-            XposedHelpers.findAndHookMethod(
+            XposedBridge.hookAllMethods(
                 aarClass,
                 "createClockIconBitmap",
-                Context::class.java,
-                String::class.java,
-                String::class.java,
-                Boolean::class.javaPrimitiveType!!,
-                Int::class.javaPrimitiveType!!,
-                Int::class.javaPrimitiveType!!,
-                String::class.java,
-                Int::class.javaPrimitiveType!!,
-                Boolean::class.javaPrimitiveType!!,
-                Boolean::class.javaPrimitiveType!!,
                 object : XC_MethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
                         if (IN_HOOK.get() == true) return
-                        val context = param.args[0] as? Context ?: return
-                        val packageName = param.args[1] as? String ?: return
-                        val activityName = param.args[2] as? String
+                        val args = param.args
+                        if (args.size < 8) return
+                        val context = args[0] as? Context ?: return
+                        val packageName = args[1] as? String ?: return
+                        val activityName = args.getOrNull(2) as? String
                         val irm = param.thisObject ?: return
 
                         val config = ConfigReader.getSnapshot(context)
@@ -684,13 +613,14 @@ object IconBitmapHooks {
                             return
                         }
 
-                        // Let createSimpleStyleClock -> createSimpleStyleClockIconInTheme render
-                        // each individual clock layer ("clock_dial", "clock_hour", "clock_minute",
-                        // "clock_dial_center") natively using our tf.a.g() monochrome palette.
                         val holder = resolveIrmReflection(irm.javaClass)
-                        val rawStyleMode = (param.args[7] as? Int) ?: 0
-                        if (rawStyleMode != 5 && rawStyleMode != 6) {
-                            param.args[7] = if (isAlienMode(holder, irm)) 6 else 5
+                        val iconTypeIdx = findClockIconTypeIndex(args)
+                        val styleModeIdx = (iconTypeIdx + 1).takeIf { it < args.size && args[it] is Int }
+                        if (styleModeIdx != null) {
+                            val rawStyleMode = (args[styleModeIdx] as? Int) ?: 0
+                            if (rawStyleMode != 5 && rawStyleMode != 6) {
+                                args[styleModeIdx] = if (isAlienMode(holder, irm)) 6 else 5
+                            }
                         }
                         param.setObjectExtra(EXTRA_PENDING_ACTION, action)
                     }
@@ -701,10 +631,14 @@ object IconBitmapHooks {
                             val pending = param.getObjectExtra(EXTRA_PENDING_ACTION) as? RenderAction ?: return
                             if (pending == RenderAction.PASS_THROUGH) return
 
-                            val iconType = param.args[6] as? String
+                            val args = param.args
+                            val iconType = args.getOrNull(findClockIconTypeIndex(args)) as? String
                             val resultBitmap = param.result as? Bitmap
-                            if (iconType == "clock_dial" && isLauncherProcess) {
-                                val context = param.args[0] as? Context
+                            val includeStaticPlate = shouldIncludeStaticGlassPlate()
+                            if (iconType == "clock_dial" && isLauncherProcess &&
+                                (pending != RenderAction.RENDER_DYNAMIC_LIQUID_GLASS || !includeStaticPlate)
+                            ) {
+                                val context = args.getOrNull(0) as? Context
                                 val irm = param.thisObject
                                 if (context != null && irm != null) {
                                     val config = ConfigReader.getSnapshot(context)
@@ -717,7 +651,7 @@ object IconBitmapHooks {
                                     val dial = if (pending == RenderAction.RENDER_DYNAMIC_LIQUID_GLASS) {
                                         renderEmptyLauncherClockDialLiquidGlass(iconSize, maskBitmap)
                                     } else {
-                                        val addBorder = (param.args[3] as? Boolean) ?: true
+                                        val addBorder = (args.getOrNull(3) as? Boolean) ?: true
                                         val palette = resolvePalette(irm, lightCtx, config)
                                         renderEmptyLauncherClockDialMonochrome(
                                             irm = irm,
@@ -735,7 +669,7 @@ object IconBitmapHooks {
                             }
                             if (resultBitmap != null) {
                                 if (pending == RenderAction.RENDER_DYNAMIC_LIQUID_GLASS && iconType == "clock_dial") {
-                                    val context = param.args[0] as? Context
+                                    val context = args.getOrNull(0) as? Context
                                     val irm = param.thisObject
                                     if (context != null && irm != null) {
                                         val config = ConfigReader.getSnapshot(context)
@@ -749,7 +683,7 @@ object IconBitmapHooks {
                                             glassColors = glassColors,
                                             iconSize = resultBitmap.width.coerceAtLeast(1),
                                             maskBitmap = maskBitmap,
-                                            includeStaticGlassPlate = !isLauncherProcess
+                                            includeStaticGlassPlate = includeStaticPlate
                                         )
                                         markRendered(converted)
                                         param.result = converted
@@ -761,9 +695,9 @@ object IconBitmapHooks {
                             }
 
                             if (iconType == "clock_dial") {
-                                val context = param.args[0] as? Context ?: return
-                                val packageName = param.args[1] as? String ?: return
-                                val addBorder = (param.args[3] as? Boolean) ?: true
+                                val context = args.getOrNull(0) as? Context ?: return
+                                val packageName = args.getOrNull(1) as? String ?: return
+                                val addBorder = (args.getOrNull(3) as? Boolean) ?: true
                                 val irm = param.thisObject ?: return
                                 val config = ConfigReader.getSnapshot(context)
                                 if (!config.enabled) return
@@ -781,7 +715,7 @@ object IconBitmapHooks {
                                         glassColors = glassColors,
                                         iconSize = iconSize,
                                         maskBitmap = maskBitmap,
-                                        includeStaticPlate = !isLauncherProcess
+                                        includeStaticPlate = includeStaticPlate
                                     )
                                 } else {
                                     val palette = resolvePalette(irm, lightCtx, config)
@@ -812,12 +746,24 @@ object IconBitmapHooks {
         }
     }
 
-    private fun hookLauncherTfColors(cl: ClassLoader) {
-        val tfClass = XposedHelpers.findClassIfExists("tf.a", cl) ?: return
+    private fun findClockIconTypeIndex(args: Array<Any?>): Int {
+        for (i in 3 until args.size) {
+            val v = args[i]
+            if (v is String && v.startsWith("clock_")) {
+                return i
+            }
+        }
+        return 6
+    }
+
+    private fun hookLauncherTfColors(symbols: LauncherSymbols?) {
+        val tfMethod = symbols?.tfColorsMethod ?: run {
+            XposedBridge.log("$TAG: TfColors method not resolved")
+            return
+        }
         try {
-            XposedHelpers.findAndHookMethod(
-                tfClass,
-                "g",
+            XposedBridge.hookMethod(
+                tfMethod,
                 object : XC_MethodHook() {
                     override fun afterHookedMethod(param: MethodHookParam) {
                         if (IN_HOOK.get() == true) return
@@ -870,7 +816,7 @@ object IconBitmapHooks {
                 }
             )
         } catch (t: Throwable) {
-            XposedBridge.log("$TAG: hook tf.a.g failed: ${t.message}")
+            XposedBridge.log("$TAG: hook TfColors.${tfMethod.name} failed: ${t.message}")
         }
     }
 
@@ -879,20 +825,11 @@ object IconBitmapHooks {
             "com.bbk.launcher2.icon.data.iconcache.IconManager",
             cl
         ) ?: return
-        val itemInfoClass = XposedHelpers.findClassIfExists(
-            "com.bbk.launcher2.launcherCommon.mode.e",
-            cl
-        ) ?: return
 
         try {
-            XposedHelpers.findAndHookMethod(
+            XposedBridge.hookAllMethods(
                 iconManagerClass,
                 "getExploreHotseatIcon",
-                itemInfoClass,
-                Boolean::class.javaPrimitiveType!!,
-                Int::class.javaPrimitiveType!!,
-                Bitmap::class.java,
-                Drawable::class.java,
                 object : XC_MethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
                         HOTSEAT_RENDERED_IN_IRM.set(false)
@@ -903,18 +840,10 @@ object IconBitmapHooks {
                         if (HOTSEAT_RENDERED_IN_IRM.get() == true) return
                         val resultBitmap = param.result as? Bitmap ?: return
                         if (renderedBitmaps.contains(resultBitmap)) return
-                        val itemInfo = param.args[0] ?: return
-                        val pkg = try {
-                            XposedHelpers.callMethod(itemInfo, "getPackageName") as? String
-                        } catch (_: Throwable) {
-                            null
-                        } ?: return
+                        val itemInfo = param.args.firstOrNull() ?: return
+                        val pkg = LauncherSymbolResolver.extractPackageName(itemInfo) ?: return
                         if (pkg.isEmpty()) return
-                        val act = try {
-                            XposedHelpers.callMethod(itemInfo, "f") as? String
-                        } catch (_: Throwable) {
-                            null
-                        }
+                        val act = LauncherSymbolResolver.extractActivityName(itemInfo)
 
                         val rawCtx = AndroidAppHelper.currentApplication() ?: return
                         val config = ConfigReader.getSnapshot(rawCtx)
@@ -943,11 +872,12 @@ object IconBitmapHooks {
                             return
                         }
 
+                        val srcArgDrawable = param.args.firstOrNull { it is Drawable } as? Drawable
                         val rendered = renderForAction(
                             irm = irm,
                             lightCtx = lightCtx,
                             srcDrawableProvider = {
-                                (param.args[4] as? Drawable)
+                                srcArgDrawable
                                     ?: resolveAppDrawable(lightCtx, pkg, act)
                                     ?: BitmapDrawable(lightCtx.resources, resultBitmap)
                             },
@@ -970,50 +900,34 @@ object IconBitmapHooks {
     }
 
     /**
-     * Hooks OriginOS 7's multi-cell stretched / deform icon builders (`2x1`, `1x2`, `2x2` — e.g.
-     * Claude `2x2`, Gemini `1x2`, Google Calendar `2x1`, and stretched system icons) so they are
-     * cleanly themed in HYBRID, FULL_MONOCHROME, and LIQUID_GLASS modes with pixel-exact G2 masks.
+     * Hooks OriginOS 7's multi-cell stretched / deform icon builders (`2x1`, `1x2`, `2x2`)
+     * dynamically via DEX-resolved symbols so stretched icons work across all OriginOS 7 versions.
      */
-    private fun hookLauncherMorphIcons(cl: ClassLoader) {
-        val itemInfoClass = XposedHelpers.findClassIfExists(
-            "com.bbk.launcher2.launcherCommon.mode.e",
-            cl
-        ) ?: return
-
-        // 1) Primary stretched bitmap builder: MorphIconUtils.q (createOverseaRuleScaleBitmap)
-        val morphUtilsClass = XposedHelpers.findClassIfExists("a4.g", cl)
-        if (morphUtilsClass != null) {
+    private fun hookLauncherMorphIcons(cl: ClassLoader, symbols: LauncherSymbols?) {
+        // 1) Primary stretched bitmap builder: MorphIconUtils (e.g. createOverseaRuleScaleBitmap)
+        symbols?.morphScaleBitmapMethod?.let { morphMethod ->
             try {
-                XposedHelpers.findAndHookMethod(
-                    morphUtilsClass,
-                    "q",
-                    Bitmap::class.java,
-                    Int::class.javaPrimitiveType!!,
-                    Int::class.javaPrimitiveType!!,
-                    Int::class.javaPrimitiveType!!,
-                    Int::class.javaPrimitiveType!!,
-                    Int::class.javaPrimitiveType!!,
-                    String::class.java,
-                    String::class.java,
-                    itemInfoClass,
-                    Boolean::class.javaPrimitiveType!!,
-                    Boolean::class.javaPrimitiveType!!,
-                    Boolean::class.javaPrimitiveType!!,
+                XposedBridge.hookMethod(
+                    morphMethod,
                     object : XC_MethodHook() {
                         override fun afterHookedMethod(param: MethodHookParam) {
                             if (IN_HOOK.get() == true) return
                             val resultBitmap = param.result as? Bitmap ?: return
                             if (renderedBitmaps.contains(resultBitmap)) return
 
-                            val morphState = (param.args[1] as? Int) ?: 0
+                            val morphState = (param.args.getOrNull(1) as? Int) ?: 0
                             val (spanX, spanY) = morphStateToSpan(morphState)
                             if (spanX <= 1 && spanY <= 1) return
 
-                            val itemInfo = param.args[8]
-                            val pkg = (param.args[6] as? String)?.takeIf { it.isNotBlank() }
+                            val stringArgs = param.args.filterIsInstance<String>()
+                            val itemInfo = param.args.firstOrNull { arg ->
+                                arg != null && arg !is Bitmap && arg !is String &&
+                                    arg !is Number && arg !is Boolean
+                            }
+                            val pkg = stringArgs.getOrNull(0)?.takeIf { it.isNotBlank() }
                                 ?: extractPackageFromItemInfo(itemInfo)
                                 ?: return
-                            val act = (param.args[7] as? String)?.takeIf { it.isNotBlank() }
+                            val act = stringArgs.getOrNull(1)?.takeIf { it.isNotBlank() }
                                 ?: extractActivityFromItemInfo(itemInfo)
 
                             val themed = renderStretchedIconForLauncher(
@@ -1032,106 +946,72 @@ object IconBitmapHooks {
                     }
                 )
             } catch (t: Throwable) {
-                XposedBridge.log("$TAG: hook MorphIconUtils.q failed: ${t.message}")
+                XposedBridge.log("$TAG: hook MorphIconUtils.${morphMethod.name} failed: ${t.message}")
             }
         }
 
-        // 2) Safety net on DeformIconSizeStyleManager (x3.b.Z0 & b1) for any non-oversea morph branch
-        val deformMgrClass = XposedHelpers.findClassIfExists("x3.b", cl)
-        if (deformMgrClass != null) {
-            val hookDrawableMethod = { methodName: String ->
-                try {
-                    XposedHelpers.findAndHookMethod(
-                        deformMgrClass,
-                        methodName,
-                        BitmapDrawable::class.java,
-                        Int::class.javaPrimitiveType!!,
-                        Int::class.javaPrimitiveType!!,
-                        String::class.java,
-                        String::class.java,
-                        itemInfoClass,
-                        object : XC_MethodHook() {
-                            override fun afterHookedMethod(param: MethodHookParam) {
-                                if (IN_HOOK.get() == true) return
-                                val outDrawable = param.result as? BitmapDrawable ?: return
-                                val resultBitmap = outDrawable.bitmap ?: return
-                                if (renderedBitmaps.contains(resultBitmap)) return
+        // 2) Safety net on DeformIconSizeStyleManager BitmapDrawable builders
+        for (deformMethod in symbols?.deformMgrDrawableMethods.orEmpty()) {
+            try {
+                XposedBridge.hookMethod(
+                    deformMethod,
+                    object : XC_MethodHook() {
+                        override fun afterHookedMethod(param: MethodHookParam) {
+                            if (IN_HOOK.get() == true) return
+                            val outDrawable = param.result as? BitmapDrawable ?: return
+                            val resultBitmap = outDrawable.bitmap ?: return
+                            if (renderedBitmaps.contains(resultBitmap)) return
 
-                                val morphState = (param.args[1] as? Int) ?: 0
-                                val (spanX, spanY) = morphStateToSpan(morphState)
-                                if (spanX <= 1 && spanY <= 1) return
+                            val morphState = (param.args.getOrNull(1) as? Int) ?: 0
+                            val (spanX, spanY) = morphStateToSpan(morphState)
+                            if (spanX <= 1 && spanY <= 1) return
 
-                                val itemInfo = param.args[5]
-                                val pkg = (param.args[3] as? String)?.takeIf { it.isNotBlank() }
-                                    ?: extractPackageFromItemInfo(itemInfo)
-                                    ?: return
-                                val act = (param.args[4] as? String)?.takeIf { it.isNotBlank() }
-                                    ?: extractActivityFromItemInfo(itemInfo)
+                            val itemInfo = param.args.getOrNull(5)
+                            val pkg = (param.args.getOrNull(3) as? String)?.takeIf { it.isNotBlank() }
+                                ?: extractPackageFromItemInfo(itemInfo)
+                                ?: return
+                            val act = (param.args.getOrNull(4) as? String)?.takeIf { it.isNotBlank() }
+                                ?: extractActivityFromItemInfo(itemInfo)
 
-                                val themed = renderStretchedIconForLauncher(
-                                    cl = cl,
-                                    shapeSourceBitmap = resultBitmap,
-                                    packageName = pkg,
-                                    activityName = act,
-                                    spanX = spanX,
-                                    spanY = spanY
-                                ) ?: return
+                            val themed = renderStretchedIconForLauncher(
+                                cl = cl,
+                                shapeSourceBitmap = resultBitmap,
+                                packageName = pkg,
+                                activityName = act,
+                                spanX = spanX,
+                                spanY = spanY
+                            ) ?: return
 
-                                markRendered(themed)
-                                val appCtx = AndroidAppHelper.currentApplication()
-                                val res = appCtx?.resources
-                                param.result = try {
-                                    val q0Class = XposedHelpers.findClassIfExists(
-                                        "com.bbk.launcher2.launcherCommon.util.q0",
-                                        cl
-                                    )
-                                    if (q0Class != null && res != null) {
-                                        XposedHelpers.newInstance(q0Class, res, themed)
-                                    } else {
-                                        BitmapDrawable(res, themed)
-                                    }
-                                } catch (_: Throwable) {
-                                    BitmapDrawable(res, themed)
-                                }
-                            }
+                            markRendered(themed)
+                            val appCtx = AndroidAppHelper.currentApplication()
+                            val res = appCtx?.resources
+                            param.result = wrapBitmapLikeDrawable(outDrawable, res, themed)
                         }
-                    )
-                } catch (t: Throwable) {
-                    XposedBridge.log("$TAG: hook x3.b.$methodName failed: ${t.message}")
-                }
+                    }
+                )
+            } catch (t: Throwable) {
+                XposedBridge.log("$TAG: hook DeformMgr.${deformMethod.name} failed: ${t.message}")
             }
-            hookDrawableMethod("Z0")
-            hookDrawableMethod("b1")
         }
     }
 
     /**
-     * Hooks OriginOS 7's live dynamic Clock renderer (`q3.a`, `Launcher.DynamicClockIcon`) so that
-     * in `FULL_MONOCHROME` and `LIQUID_GLASS` modes:
-     * 1. The base dial has ZERO baked-in static hands (preventing duplicate frozen minute/hour hands).
-     * 2. The live rotating hour hand, minute hand (+ 30% outer ring), and moving second dot are
-     *    rendered cleanly from `com.vivo.simpleiconthemeres`'s official hand-authored vector assets
-     *    in the active monochrome palette or Liquid Glass glyph color — even when OriginOS's native
-     *    Simple Icon Style is disabled.
+     * Hooks OriginOS 7's live dynamic Clock renderer (`Launcher.DynamicClockIcon`) resolved via DEX
+     * scanning so the live dial & rotating hands render cleanly across all OriginOS 7 builds.
      */
-    private fun hookLauncherDynamicClock(cl: ClassLoader) {
-        val dynamicClockClass = XposedHelpers.findClassIfExists("q3.a", cl)
-        if (dynamicClockClass == null) {
-            XposedBridge.log("$TAG: q3.a (DynamicClockIcon) not found")
+    private fun hookLauncherDynamicClock(cl: ClassLoader, symbols: LauncherSymbols?) {
+        val clockCreateMethod = symbols?.dynamicClockCreateMethod ?: run {
+            XposedBridge.log("$TAG: DynamicClockIcon create method not resolved")
             return
         }
 
         try {
-            XposedHelpers.findAndHookMethod(
-                dynamicClockClass,
-                "R",
-                Context::class.java,
-                Int::class.javaPrimitiveType!!,
-                Int::class.javaPrimitiveType!!,
+            XposedBridge.hookMethod(
+                clockCreateMethod,
                 object : XC_MethodHook() {
                     override fun afterHookedMethod(param: MethodHookParam) {
                         if (IN_HOOK.get() == true) return
-                        val rawCtx = (param.args[0] as? Context)
+                        val rawCtx = (param.args.getOrNull(0) as? Context)
                             ?: AndroidAppHelper.currentApplication()
                             ?: return
                         val config = ConfigReader.getSnapshot(rawCtx)
@@ -1142,22 +1022,36 @@ object IconBitmapHooks {
                             return
                         }
 
-                        val morphState = (param.args[1] as? Int) ?: 3
+                        val morphState = (param.args.getOrNull(1) as? Int) ?: 3
                         val clockObj = param.thisObject ?: return
                         val structMap = try {
-                            XposedHelpers.getObjectField(clockObj, "J") as? Map<*, *>
+                            symbols.dynamicClockStructMapField?.get(clockObj) as? Map<*, *>
                         } catch (_: Throwable) {
                             null
                         } ?: return
                         val struct = structMap[morphState] ?: return
 
+                        val bitmapFields = struct.javaClass.declaredFields.filter {
+                            !Modifier.isStatic(it.modifiers) && it.type == Bitmap::class.java
+                        }.onEach { it.isAccessible = true }
+                        val drawableFields = struct.javaClass.declaredFields.filter {
+                            !Modifier.isStatic(it.modifiers) && BitmapDrawable::class.java.isAssignableFrom(it.type)
+                        }.onEach { it.isAccessible = true }
+
+                        val dialField = symbols.clockStructDialField ?: bitmapFields.getOrNull(0)
+                        val hourField = symbols.clockStructHourField ?: bitmapFields.getOrNull(1)
+                        val minuteField = symbols.clockStructMinuteField ?: bitmapFields.getOrNull(2)
+                        val secondField = symbols.clockStructSecondField ?: bitmapFields.getOrNull(3)
+                        val hourDrawableField = symbols.clockStructHourDrawableField ?: drawableFields.getOrNull(0)
+                        val minuteDrawableField = symbols.clockStructMinuteDrawableField ?: drawableFields.getOrNull(1)
+                        val secondDrawableField = symbols.clockStructSecondDrawableField ?: drawableFields.getOrNull(2)
+
                         val lightCtx = LightContextHelper.pinLight(rawCtx)
                         val irm = getExploreRedrawManagerInstance(cl)
                             ?: getIconRedrawMangerInstance(lightCtx, cl)
 
-                        val existingDial = (XposedHelpers.getObjectField(struct, "a") as? Bitmap)
-                            ?: (param.result as? Bitmap)
-                        val existingHourDrawable = XposedHelpers.getObjectField(struct, "e") as? BitmapDrawable
+                        val existingDial = (dialField?.get(struct) as? Bitmap) ?: (param.result as? Bitmap)
+                        val existingHourDrawable = hourDrawableField?.get(struct) as? BitmapDrawable
                         val existingHourBmp = existingHourDrawable?.bitmap
                         val dialW = existingDial?.width?.takeIf { it > 0 } ?: 192
                         val dialH = existingDial?.height?.takeIf { it > 0 } ?: 192
@@ -1188,10 +1082,22 @@ object IconBitmapHooks {
                             } else {
                                 PaletteResolver.resolveLiquidGlass(lightCtx, config)
                             }
-                            newDial = renderEmptyLauncherClockDialLiquidGlass(
-                                width = dialW,
-                                height = dialH
-                            )
+                            newDial = if (shouldIncludeStaticGlassPlate()) {
+                                LiquidGlassRenderer.renderAppLiquidGlass(
+                                    lightContext = lightCtx,
+                                    srcDrawable = android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT),
+                                    glassColors = glassColors,
+                                    iconSize = minOf(dialW, dialH),
+                                    maskBitmap = if (spanX == 1 && spanY == 1) maskBitmap else null,
+                                    includeStaticGlassPlate = true,
+                                    packageName = "com.android.BBKClock"
+                                )
+                            } else {
+                                renderEmptyLauncherClockDialLiquidGlass(
+                                    width = dialW,
+                                    height = dialH
+                                )
+                            }
                             handColor = glassColors.glyphColor
                         } else {
                             val palette = if (irm != null) {
@@ -1273,47 +1179,47 @@ object IconBitmapHooks {
                         }
 
                         val res = rawCtx.resources
-                        val hourQ0 = wrapInLauncherDrawable(cl, res, newHour, existingHourDrawable)
-                        val prevMinuteDrawable = XposedHelpers.getObjectField(struct, "f") as? BitmapDrawable
-                        val minuteQ0 = wrapInLauncherDrawable(cl, res, newMinute, prevMinuteDrawable)
-                        val prevSecondDrawable = XposedHelpers.getObjectField(struct, "g") as? BitmapDrawable
-                        val secondQ0 = if (newSecond != null) {
-                            wrapInLauncherDrawable(cl, res, newSecond, prevSecondDrawable)
+                        val hourWrapped = wrapBitmapLikeDrawable(existingHourDrawable, res, newHour)
+                        val prevMinuteDrawable = minuteDrawableField?.get(struct) as? BitmapDrawable
+                        val minuteWrapped = wrapBitmapLikeDrawable(prevMinuteDrawable, res, newMinute)
+                        val prevSecondDrawable = secondDrawableField?.get(struct) as? BitmapDrawable
+                        val secondWrapped = if (newSecond != null) {
+                            wrapBitmapLikeDrawable(prevSecondDrawable, res, newSecond)
                         } else {
                             prevSecondDrawable
                         }
 
-                        XposedHelpers.setObjectField(struct, "a", newDial)
-                        XposedHelpers.setObjectField(struct, "b", newHour)
-                        XposedHelpers.setObjectField(struct, "c", newMinute)
+                        dialField?.set(struct, newDial)
+                        hourField?.set(struct, newHour)
+                        minuteField?.set(struct, newMinute)
                         if (newSecond != null) {
-                            XposedHelpers.setObjectField(struct, "d", newSecond)
+                            secondField?.set(struct, newSecond)
                         }
-                        if (hourQ0 != null) XposedHelpers.setObjectField(struct, "e", hourQ0)
-                        if (minuteQ0 != null) XposedHelpers.setObjectField(struct, "f", minuteQ0)
-                        if (secondQ0 != null) XposedHelpers.setObjectField(struct, "g", secondQ0)
+                        if (hourWrapped != null) hourDrawableField?.set(struct, hourWrapped)
+                        if (minuteWrapped != null) minuteDrawableField?.set(struct, minuteWrapped)
+                        if (secondWrapped != null) secondDrawableField?.set(struct, secondWrapped)
 
                         markRendered(newDial)
                         param.result = newDial
                     }
                 }
             )
-            XposedBridge.log("$TAG: hooked q3.a.R (DynamicClockIcon) for themed live clock hands")
         } catch (t: Throwable) {
-            XposedBridge.log("$TAG: hook q3.a.R failed: ${t.message}")
+            XposedBridge.log("$TAG: hook DynamicClockIcon.${clockCreateMethod.name} failed: ${t.message}")
         }
     }
 
     /**
-     * Releases Launcher's cached `q3.a` live clock layers so switching modes or palettes
+     * Releases Launcher's cached DynamicClockIcon layers so switching modes or palettes
      * immediately rebuilds the live Clock dial and hands with zero stale cache.
      */
-    fun clearDynamicClockCache(cl: ClassLoader) {
+    fun clearDynamicClockCache(@Suppress("UNUSED_PARAMETER") cl: ClassLoader) {
         try {
-            val dynamicClockClass = XposedHelpers.findClassIfExists("q3.a", cl) ?: return
+            val getInstance = symbolsRef?.dynamicClockGetInstanceMethod ?: return
+            val releaseMethod = symbolsRef?.dynamicClockReleaseMethod ?: return
             val comp = clockComp ?: ComponentName("com.android.BBKClock", "com.android.BBKClock.Timer")
-            val instance = XposedHelpers.callStaticMethod(dynamicClockClass, "V", comp) ?: return
-            XposedHelpers.callMethod(instance, "A")
+            val instance = getInstance.invoke(null, comp) ?: return
+            releaseMethod.invoke(instance)
         } catch (t: Throwable) {
             XposedBridge.log("$TAG: clearDynamicClockCache failed: ${t.message}")
         }
@@ -1538,37 +1444,51 @@ object IconBitmapHooks {
         return out
     }
 
-    private fun wrapInLauncherDrawable(
-        cl: ClassLoader,
-        res: android.content.res.Resources,
-        bitmap: Bitmap,
-        previous: BitmapDrawable?
-    ): Any? {
+    private fun wrapBitmapLikeDrawable(
+        previous: BitmapDrawable?,
+        res: Resources?,
+        bitmap: Bitmap
+    ): BitmapDrawable? {
+        if (previous == null) {
+            return if (res != null) BitmapDrawable(res, bitmap) else BitmapDrawable(null, bitmap)
+        }
         return try {
-            val q0Class = XposedHelpers.findClassIfExists(
-                "com.bbk.launcher2.launcherCommon.util.q0",
-                cl
-            )
-            val drawable = if (q0Class != null) {
-                XposedHelpers.newInstance(q0Class, res, bitmap)
+            val cls = previous.javaClass
+            val instance = if (res != null) {
+                try {
+                    cls.getConstructor(Resources::class.java, Bitmap::class.java).newInstance(res, bitmap)
+                } catch (_: Throwable) {
+                    BitmapDrawable(res, bitmap)
+                }
             } else {
-                BitmapDrawable(res, bitmap)
-            }
-            if (q0Class != null && q0Class.isInstance(drawable)) {
                 try {
-                    XposedHelpers.callMethod(drawable, "c", true)
+                    cls.getConstructor(Bitmap::class.java).newInstance(bitmap)
                 } catch (_: Throwable) {
+                    BitmapDrawable(null, bitmap)
                 }
             }
-            if (previous != null && drawable is Drawable) {
-                try {
-                    drawable.alpha = previous.alpha
-                } catch (_: Throwable) {
+            if (cls.isInstance(instance)) {
+                var cur: Class<*>? = cls
+                while (cur != null && cur != BitmapDrawable::class.java && cur != Any::class.java) {
+                    for (f in cur.declaredFields) {
+                        if (!Modifier.isStatic(f.modifiers) && f.type == Boolean::class.javaPrimitiveType) {
+                            f.isAccessible = true
+                            try {
+                                f.setBoolean(instance, f.getBoolean(previous))
+                            } catch (_: Throwable) {
+                            }
+                        }
+                    }
+                    cur = cur.superclass
                 }
             }
-            drawable
+            try {
+                instance.alpha = previous.alpha
+            } catch (_: Throwable) {
+            }
+            instance
         } catch (_: Throwable) {
-            null
+            BitmapDrawable(res, bitmap)
         }
     }
 
@@ -1664,7 +1584,7 @@ object IconBitmapHooks {
                     glassColors = glassColors,
                     spanX = spanX,
                     spanY = spanY,
-                    includeStaticGlassPlate = !isLauncherProcess,
+                    includeStaticGlassPlate = shouldIncludeStaticGlassPlate(),
                     packageName = packageName
                 )
             }
@@ -1697,21 +1617,11 @@ object IconBitmapHooks {
     }
 
     private fun extractPackageFromItemInfo(itemInfo: Any?): String? {
-        if (itemInfo == null) return null
-        return try {
-            (XposedHelpers.callMethod(itemInfo, "getPackageName") as? String)?.takeIf { it.isNotBlank() }
-        } catch (_: Throwable) {
-            null
-        }
+        return LauncherSymbolResolver.extractPackageName(itemInfo)
     }
 
     private fun extractActivityFromItemInfo(itemInfo: Any?): String? {
-        if (itemInfo == null) return null
-        return try {
-            (XposedHelpers.callMethod(itemInfo, "f") as? String)?.takeIf { it.isNotBlank() }
-        } catch (_: Throwable) {
-            null
-        }
+        return LauncherSymbolResolver.extractActivityName(itemInfo)
     }
 
     private fun decideAarAction(
@@ -1779,12 +1689,14 @@ object IconBitmapHooks {
     }
 
     private fun getExploreRedrawManagerInstance(cl: ClassLoader): Any? {
-        return try {
-            val flClass = XposedHelpers.findClassIfExists("f4.l", cl)
-            if (flClass != null) {
-                val mgr = XposedHelpers.getStaticObjectField(flClass, "c")
+        for (field in symbolsRef?.aarHolderFields.orEmpty()) {
+            try {
+                val mgr = field.get(null)
                 if (mgr != null) return mgr
+            } catch (_: Throwable) {
             }
+        }
+        return try {
             val imClass = XposedHelpers.findClassIfExists(
                 "com.bbk.launcher2.icon.data.iconcache.IconManager",
                 cl
@@ -1819,12 +1731,11 @@ object IconBitmapHooks {
 
         if (action == RenderAction.RENDER_DYNAMIC_LIQUID_GLASS || action == RenderAction.RENDER_LIQUID_GLASS) {
             val glassColors = resolveLiquidGlassColors(irm, lightCtx, config)
-            val includeStaticPlate = !isLauncherProcess
+            val includeStaticPlate = shouldIncludeStaticGlassPlate()
 
             if (action == RenderAction.RENDER_DYNAMIC_LIQUID_GLASS) {
-                if (isLauncherProcess && packageName == "com.android.BBKClock") {
-                    // Never bake static hands into Launcher's base Clock bitmap (ItemIcon draws live
-                    // q3/a hands on top of it; baking static hands caused duplicate frozen minute/hour hands!).
+                if (isLauncherProcess && packageName == "com.android.BBKClock" && !includeStaticPlate) {
+                    // Never bake static hands into Launcher's base Clock bitmap when hardware LiquidGlass runs.
                     return renderEmptyLauncherClockDialLiquidGlass(iconSize, maskBitmap)
                 }
                 val dynGlass = renderDynamicLiquidGlass(
