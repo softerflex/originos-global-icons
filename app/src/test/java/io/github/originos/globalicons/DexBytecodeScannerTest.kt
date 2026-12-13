@@ -52,6 +52,13 @@ class DexBytecodeScannerTest {
         // IconUtilities.getViewBitmap must win over Launcher.Utilities even when Utilities comes first in DEX
         assertEquals("f4.IconUtilsObf", symbolMap["icon_utils.cls"])
         assertEquals("getBmpObf", symbolMap["icon_utils.bitmap_m"])
+
+        // BlurModel & BlurController must resolve dynamically and ignore inner/decoy classes & decoy setters
+        assertEquals("m4.BlurModelObf", symbolMap["blur_model.cls"])
+        assertEquals("getPsObf", symbolMap["blur_model.get_ps"])
+        assertEquals("psField", symbolMap["blur_model.ps_field"])
+        assertEquals("setPsObf", symbolMap["blur_model.set_ps"])
+        assertEquals("m4.BlurCtrlObf", symbolMap["blur_ctrl.cls"])
     }
 
     private open class BaseCellSpanStub {
@@ -122,6 +129,10 @@ class DexBytecodeScannerTest {
         val tTransApi = builder.internType("Lt0/TransApiObf;")
         val tWrongUtils = builder.internType("Lcom/bbk/launcher2/util/z;")
         val tIconUtils = builder.internType("Lf4/IconUtilsObf;")
+        val tDecoyPs = builder.internType("Lb5/DecoyPowerSaveObf;")
+        val tBlurModel = builder.internType("Lm4/BlurModelObf;")
+        val tBlurCtrlInner = builder.internType("Lm4/BlurCtrlObf\$Inner;")
+        val tBlurCtrl = builder.internType("Lm4/BlurCtrlObf;")
 
         val sLogIconCache = builder.internString("Launcher.IconCache")
         val sClearMem = builder.internString("clearIconCacheBitmap")
@@ -135,14 +146,21 @@ class DexBytecodeScannerTest {
         val sLogUtils = builder.internString("Launcher.Utilities")
         val sLogIconUtils = builder.internString("Launcher.IconUtilities")
         val sGetViewBmp = builder.internString("getViewBitmap width ")
+        val sBlurModel = builder.internString("BlurModel")
+        val sPowerSaveType = builder.internString("power_save_type")
+        val sBlurCtrl = builder.internString("Launcher.BlurController")
 
         val fHolderMgr = builder.internField(tHolder, "mgrField", tIrm)
         val fD0Scale = builder.internField(tD0, "scaleField", tFloat)
         val fSpanX = builder.internField(tCellSpan, "sx", tInt)
         val fSpanY = builder.internField(tCellSpan, "sy", tInt)
+        val fBlurOther = builder.internField(tBlurModel, "otherField", tInt)
+        val fBlurPs = builder.internField(tBlurModel, "psField", tInt)
 
         val pVoidV = builder.internProto("V", emptyList())
         val pBoolV = builder.internProto("V", listOf(tBool))
+        val pIntV = builder.internProto("V", listOf(tInt))
+        val pVoidInt = builder.internProto("I", emptyList())
         val pVoidIntArr = builder.internProto("[I", emptyList())
         val pVoidString = builder.internProto("Ljava/lang/String;", emptyList())
         val pVoidBool = builder.internProto("Z", emptyList())
@@ -158,6 +176,13 @@ class DexBytecodeScannerTest {
         val mTransIsRunning = builder.internMethod(tTransApi, "isAppOpenOrCloseAnimationRunning", pVoidBool)
         val mWrongGetBmp = builder.internMethod(tWrongUtils, "a2", pViewIntIntBmp)
         val mIconGetBmp = builder.internMethod(tIconUtils, "getBmpObf", pViewIntIntBmp)
+        val mDecoyGetPs = builder.internMethod(tDecoyPs, "readPsDecoy", pVoidInt)
+        val mBlurModelLog = builder.internMethod(tBlurModel, "logTagObf", pVoidV)
+        val mBlurModelGetPs = builder.internMethod(tBlurModel, "getPsObf", pVoidInt)
+        val mBlurModelSetOther = builder.internMethod(tBlurModel, "setOtherObf", pIntV)
+        val mBlurModelSetPs = builder.internMethod(tBlurModel, "setPsObf", pIntV)
+        val mBlurCtrlInnerLog = builder.internMethod(tBlurCtrlInner, "run", pVoidV)
+        val mBlurCtrlLog = builder.internMethod(tBlurCtrl, "initObf", pVoidV)
 
         fun constStringInsn(strKey: String, strIdOf: (String) -> Int): ShortArray {
             val strIdx = strIdOf(strKey)
@@ -220,6 +245,46 @@ class DexBytecodeScannerTest {
             buildCodeItem(
                 *constStringInsn(sLogIconUtils, s),
                 *constStringInsn(sGetViewBmp, s),
+                0x000e.toShort()
+            )
+        }
+        val cDecoyGetPs: (StringIdLookup) -> ByteArray = { s ->
+            buildCodeItem(
+                *constStringInsn(sPowerSaveType, s),
+                0x000e.toShort()
+            )
+        }
+        val cBlurModelLog: (StringIdLookup) -> ByteArray = { s ->
+            buildCodeItem(
+                *constStringInsn(sBlurModel, s),
+                0x000e.toShort()
+            )
+        }
+        val cBlurModelGetPs: (StringIdLookup) -> ByteArray = { s ->
+            buildCodeItem(
+                *constStringInsn(sPowerSaveType, s),
+                0x0059.toShort(), // iput -> psField
+                fBlurPs.toShort(),
+                0x000e.toShort()
+            )
+        }
+        val cBlurModelSetOther: (StringIdLookup) -> ByteArray = { _ ->
+            buildCodeItem(
+                0x0059.toShort(), // iput -> otherField
+                fBlurOther.toShort(),
+                0x000e.toShort()
+            )
+        }
+        val cBlurModelSetPs: (StringIdLookup) -> ByteArray = { _ ->
+            buildCodeItem(
+                0x0059.toShort(), // iput -> psField
+                fBlurPs.toShort(),
+                0x000e.toShort()
+            )
+        }
+        val cBlurCtrlLog: (StringIdLookup) -> ByteArray = { s ->
+            buildCodeItem(
+                *constStringInsn(sBlurCtrl, s),
                 0x000e.toShort()
             )
         }
@@ -287,6 +352,42 @@ class DexBytecodeScannerTest {
             superTypeIdx = tObj,
             directMethods = listOf(
                 MiniMethodDef(mIconGetBmp, 0x0009, cIconGetBmp)
+            )
+        )
+        // Decoy power_save_type caller & inner BlurController placed BEFORE real classes
+        builder.addClass(
+            classTypeIdx = tDecoyPs,
+            superTypeIdx = tObj,
+            virtualMethods = listOf(
+                MiniMethodDef(mDecoyGetPs, 0x0001, cDecoyGetPs)
+            )
+        )
+        builder.addClass(
+            classTypeIdx = tBlurModel,
+            superTypeIdx = tObj,
+            instanceFields = listOf(
+                MiniFieldDef(fBlurOther, 0x0001),
+                MiniFieldDef(fBlurPs, 0x0001)
+            ),
+            virtualMethods = listOf(
+                MiniMethodDef(mBlurModelLog, 0x0001, cBlurModelLog),
+                MiniMethodDef(mBlurModelGetPs, 0x0001, cBlurModelGetPs),
+                MiniMethodDef(mBlurModelSetOther, 0x0001, cBlurModelSetOther),
+                MiniMethodDef(mBlurModelSetPs, 0x0001, cBlurModelSetPs)
+            )
+        )
+        builder.addClass(
+            classTypeIdx = tBlurCtrlInner,
+            superTypeIdx = tObj,
+            virtualMethods = listOf(
+                MiniMethodDef(mBlurCtrlInnerLog, 0x0001, cBlurCtrlLog)
+            )
+        )
+        builder.addClass(
+            classTypeIdx = tBlurCtrl,
+            superTypeIdx = tObj,
+            virtualMethods = listOf(
+                MiniMethodDef(mBlurCtrlLog, 0x0001, cBlurCtrlLog)
             )
         )
 

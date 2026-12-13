@@ -37,6 +37,15 @@ object DexBytecodeScanner {
         val isWrite: Boolean
     )
 
+    data class DexMethodFieldWrites(
+        val className: String,
+        val methodName: String,
+        val paramDescriptors: List<String>,
+        val returnDescriptor: String,
+        val isStatic: Boolean,
+        val writtenFields: List<DexFieldAccess>
+    )
+
     /**
      * Rule to extract `iget`/`iput` field references appearing inside a method after a specific
      * `const-string` literal (e.g. `toString()` log labels).
@@ -73,7 +82,8 @@ object DexBytecodeScanner {
         val fieldTraceRules: List<FieldTraceRule> = emptyList(),
         val staticFieldTypeDescriptors: Set<String> = emptySet(),
         val methodNameExactLookup: Set<String> = emptySet(),
-        val trackInnerClassesOfAnchorClasses: Set<String> = emptySet()
+        val trackInnerClassesOfAnchorClasses: Set<String> = emptySet(),
+        val traceFieldWritesOfAnchorClasses: Set<String> = emptySet()
     )
 
     data class DexScanResult(
@@ -83,7 +93,8 @@ object DexBytecodeScanner {
         val methodsByExactName: Map<String, List<DexMethodSignature>>,
         val staticZeroArgMethodsByReturnType: Map<String, List<DexMethodSignature>>,
         val classMethods: Map<String, List<DexMethodSignature>>,
-        val clockStructFields: ClockStructFieldsResult?
+        val clockStructFields: ClockStructFieldsResult?,
+        val methodFieldWrites: Map<String, List<DexMethodFieldWrites>> = emptyMap()
     )
 
     private const val ACC_STATIC = 0x0008
@@ -155,6 +166,7 @@ object DexBytecodeScanner {
         val methodsByExactName = HashMap<String, MutableList<DexMethodSignature>>()
         val staticZeroArgByReturn = HashMap<String, MutableList<DexMethodSignature>>()
         val classMethods = HashMap<String, MutableList<DexMethodSignature>>()
+        val methodFieldWrites = HashMap<String, MutableList<DexMethodFieldWrites>>()
         var clockStructFields: ClockStructFieldsResult? = null
 
         val allWantedStrings = LinkedHashSet<String>(query.anchorStrings.size + query.fieldTraceRules.size + 4)
@@ -209,6 +221,7 @@ object DexBytecodeScanner {
             }
 
             val hitClassDescriptorsInThisDex = HashSet<String>()
+            val fieldWriteTraceClassDescs = HashSet<String>()
             var clockMethodContext: ClockTraceContext? = null
 
             for (classDefIdx in 0 until reader.classDefsSize) {
@@ -324,6 +337,9 @@ object DexBytecodeScanner {
                             if (query.trackInnerClassesOfAnchorClasses.contains(a)) {
                                 tempMatchedClasses.add(classDesc)
                             }
+                            if (query.traceFieldWritesOfAnchorClasses.contains(a)) {
+                                fieldWriteTraceClassDescs.add(classDesc)
+                            }
                         }
                     }
 
@@ -364,7 +380,7 @@ object DexBytecodeScanner {
                     pendingMethodListClasses.add(outerPrefix)
                 }
             }
-            if (pendingMethodListClasses.isNotEmpty() || clockMethodContext != null) {
+            if (pendingMethodListClasses.isNotEmpty() || clockMethodContext != null || fieldWriteTraceClassDescs.isNotEmpty()) {
                 for (classDefIdx in 0 until reader.classDefsSize) {
                     val classTypeIdx = reader.readClassTypeIdx(classDefIdx)
                     val classDesc = reader.readTypeDescriptor(classTypeIdx)
@@ -374,8 +390,9 @@ object DexBytecodeScanner {
                     val isTrackedInner = pendingMethodListClasses.any { classDesc.startsWith(it) }
                     val isClockStructClass = clockMethodContext != null &&
                         classDesc == clockMethodContext.structClassDesc
+                    val isFieldWriteTarget = fieldWriteTraceClassDescs.contains(classDesc)
 
-                    if (!isTrackedInner && !isClockStructClass) continue
+                    if (!isTrackedInner && !isClockStructClass && !isFieldWriteTarget) continue
 
                     if (isTrackedInner) {
                         val className = descriptorToClassName(classDesc)
@@ -409,6 +426,41 @@ object DexBytecodeScanner {
                         }
                     }
 
+                    if (isFieldWriteTarget) {
+                        val className = descriptorToClassName(classDesc)
+                        val list = methodFieldWrites.getOrPut(className) { ArrayList() }
+                        reader.seek(classDataOff)
+                        val sf = reader.readUleb128()
+                        val inf = reader.readUleb128()
+                        val dm = reader.readUleb128()
+                        val vm = reader.readUleb128()
+                        for (i in 0 until (sf + inf)) {
+                            reader.readUleb128(); reader.readUleb128()
+                        }
+                        var mIdx = 0
+                        for (m in 0 until (dm + vm)) {
+                            if (m == dm) mIdx = 0
+                            mIdx += reader.readUleb128()
+                            val flags = reader.readUleb128()
+                            val cOff = reader.readUleb128()
+                            if (cOff == 0) continue
+                            val writes = collectInstanceFieldWrites(reader, cOff)
+                            if (writes.isNotEmpty()) {
+                                val pIdx = reader.readMethodProtoIdx(mIdx)
+                                list.add(
+                                    DexMethodFieldWrites(
+                                        className = className,
+                                        methodName = reader.readMethodName(mIdx),
+                                        paramDescriptors = reader.readProtoParamDescriptors(pIdx),
+                                        returnDescriptor = reader.readProtoReturnDescriptor(pIdx),
+                                        isStatic = (flags and ACC_STATIC) != 0,
+                                        writtenFields = writes
+                                    )
+                                )
+                            }
+                        }
+                    }
+
                     if (isClockStructClass && clockStructFields == null) {
                         clockStructFields = resolveClockStructFieldsFromClass(
                             reader = reader,
@@ -428,7 +480,8 @@ object DexBytecodeScanner {
             methodsByExactName = methodsByExactName,
             staticZeroArgMethodsByReturnType = staticZeroArgByReturn,
             classMethods = classMethods,
-            clockStructFields = clockStructFields
+            clockStructFields = clockStructFields,
+            methodFieldWrites = methodFieldWrites
         )
     }
 
@@ -524,6 +577,44 @@ object DexBytecodeScanner {
             pos += widthUnits * 2
         }
         return result
+    }
+
+    private fun collectInstanceFieldWrites(
+        reader: DexReader,
+        codeOff: Int
+    ): List<DexFieldAccess> {
+        val insnsSize = reader.readU32(codeOff + 12)
+        if (insnsSize <= 0 || insnsSize > 65536) return emptyList()
+        val insnsStart = codeOff + 16
+        val insnsEnd = insnsStart + insnsSize * 2
+        if (insnsEnd > reader.size) return emptyList()
+
+        var result: ArrayList<DexFieldAccess>? = null
+        var pos = insnsStart
+        while (pos < insnsEnd) {
+            val unit = reader.readU16(pos)
+            val widthUnits = instructionWidthUnits(reader, pos, unit)
+            if (widthUnits <= 0) break
+
+            val op = unit and 0xFF
+            if (op in 0x59..0x5f && pos + 4 <= insnsEnd) {
+                val fieldId = reader.readU16(pos + 2)
+                val ownerDesc = reader.readFieldClassDescriptor(fieldId)
+                val fieldName = reader.readFieldName(fieldId)
+                val fieldType = reader.readFieldTypeDescriptor(fieldId)
+                val list = result ?: ArrayList<DexFieldAccess>(4).also { result = it }
+                list.add(
+                    DexFieldAccess(
+                        declaringClassDescriptor = ownerDesc,
+                        fieldName = fieldName,
+                        fieldTypeDescriptor = fieldType,
+                        isWrite = true
+                    )
+                )
+            }
+            pos += widthUnits * 2
+        }
+        return result ?: emptyList()
     }
 
     private data class MethodRef(

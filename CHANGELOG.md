@@ -5,6 +5,32 @@ All notable changes to this project are documented in this file.
 
 ---
 
+## [2026-12-13] — Исправление LiquidGlass в режиме энергосбережения и при удержании иконок / Power Saving Mode & DragView LiquidGlass Fix (v1.1.2)
+
+### 🇷🇺 Русский
+- **Добавлено:**
+  - Универсальное динамическое разрешение `BlurModel` и `BlurController` через трассировку `iput`-записей полей в DEX-сканере (`DexBytecodeScanner.traceFieldWritesOfAnchorClasses`, `LauncherSymbolResolver`, схема кэша обновлена до `v4`) — без единого захардкоженного R8-имени, работает на любых прошивках OriginOS 7.
+  - Живой аппаратный **LiquidGlass** для перетаскиваемых и удерживаемых иконок (`BaseDragView` / `DragView`) с точным выравниванием под `mBlurSizeOutline` и границами глифа, при сохранении нативного размытия лаунчера для папок и виджетов.
+  - Регрессионные unit-тесты на разрешение `BlurModel`/`BlurController` с обходом внутренних классов (`$Inner`) и ложных сеттеров (`DexBytecodeScannerTest`).
+- **Исправлено:**
+  - Исправлено отключение размытия **LiquidGlass** на подложках закрытых папок `2×1` и `2×2` (`OriginFolderIconBlurView`), панели дока (`Hotseat` / `NinePatchInsideBlurView`) и всплывающих контекстных меню (`ArrowPopup`) при включённом системном режиме энергосбережения (`power_save_type=2`), не затрагивая само энергосбережение системы (60 Гц, троттлинг и ограничения фона).
+  - Устранено 500–800 мс «выбеливание» и резкий скачок всех иконок внутри папок в режиме энергосбережения во время свайпа страниц, открытия/закрытия папок и выхода из приложений (ранее `LAYER_TYPE_HARDWARE` у `CellLayout` заставлял шейдеры иконок сэмплировать непрозрачную серо-белую подложку `ContainerForIconInFolder` до момента сброса аппаратного слоя).
+  - Добавлена мгновенная живая синхронизация политики размытия (`syncPowerSaveBlurPolicy`) при переключении режимов модуля (`LiquidGlass ↔ Обычные / Выкл`) прямо в режиме энергосбережения без перезапуска лаунчера.
+  - Исправлено исчезновение стеклянной плитки **LiquidGlass** у иконки приложения при долгом нажатии / перетаскивании.
+
+### 🇬🇧 English
+- **Added:**
+  - Universal dynamic resolution of `BlurModel` and `BlurController` via Dalvik `iput` field-write tracing in `DexBytecodeScanner` (`traceFieldWritesOfAnchorClasses`) and `LauncherSymbolResolver` (cache schema bumped to `v4`) — zero hardcoded R8 symbol names across any OriginOS 7 firmware.
+  - Live hardware **LiquidGlass** support for long-pressed and dragged app icons (`BaseDragView` / `DragView`), aligned via `getBlurSizeOutline()` and bitmap bounds while preserving Launcher's native drag blur on folders and widgets.
+  - Regression unit tests verifying `BlurModel`/`BlurController` resolution against inner classes (`$Inner`), unrelated `power_save_type` callers, and decoy int setters (`DexBytecodeScannerTest`).
+- **Fixed:**
+  - Fixed closed `2×1`/`2×2` folder backdrops (`OriginFolderIconBlurView`), dock pill (`Hotseat` / `NinePatchInsideBlurView`), and long-press context popups (`ArrowPopup`) turning into flat opaque gray slabs in Power Saving Mode (`power_save_type=2`), while leaving system battery saver behavior (60 Hz, throttling, background limits) completely untouched.
+  - Eliminated the 500–800 ms milky-white washout and post-settle snap across all folder icons during page swipes, folder open/close animations, and app exits in Power Saving Mode (caused by `CellLayout`'s temporary `LAYER_TYPE_HARDWARE` FBO sampling `ContainerForIconInFolder`'s opaque fallback slab).
+  - Added live blur policy synchronization (`syncPowerSaveBlurPolicy`) when toggling between `LiquidGlass` and other modes/off while Power Saving Mode is active, with no Launcher restart required.
+  - Fixed dragged / long-pressed app icons losing their **LiquidGlass** plate and rendering as bare floating glyphs.
+
+---
+
 ## [2026-12-13] — Исправление анимации выхода из папок и холодного кэша LiquidGlass / Folder Exit & Cold-Cache LiquidGlass Fix (v1.1.1)
 
 ### 🇷🇺 Русский

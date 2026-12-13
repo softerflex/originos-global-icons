@@ -46,7 +46,7 @@
 - Android SDK `34–35` (`minSdk 34`, `targetSdk 35`), ViewBinding, Material 3 (`1.12.0`)
 - Xposed / LSPosed API (`minApiVersion 93`, `targetApiVersion 100`)
 - Gradle `8.9` (`AGP 8.6.1`)
-- JUnit `4.13.2` + Robolectric `4.13` (**67** unit-тестов в **10** наборах)
+- JUnit `4.13.2` + Robolectric `4.13` (**72** unit-теста в **11** наборах)
 
 ### Сборка из исходников
 1. Клонируйте репозиторий.
@@ -111,7 +111,7 @@
 - Android SDK `34–35` (`minSdk 34`, `targetSdk 35`), ViewBinding, Material 3 (`1.12.0`)
 - Xposed / LSPosed API (`minApiVersion 93`, `targetApiVersion 100`)
 - Gradle `8.9` (`AGP 8.6.1`)
-- JUnit `4.13.2` + Robolectric `4.13` (**67** unit tests across **10** suites)
+- JUnit `4.13.2` + Robolectric `4.13` (**72** unit tests across **11** suites)
 
 ### Build from Source
 1. Clone the repository.

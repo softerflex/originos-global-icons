@@ -30,7 +30,7 @@ object LauncherSymbolResolver {
 
     private const val TAG = "OGIcons"
     private const val CACHE_FILE_NAME = "og_icons_symbols_v2.props"
-    private const val CACHE_SCHEMA = "v3"
+    private const val CACHE_SCHEMA = "v4"
     private const val AAR_IRM_CLASS = "com.example.iconredrawmanager.IconRedrawManager"
     private const val AAR_IRM_DESCRIPTOR = "Lcom/example/iconredrawmanager/IconRedrawManager;"
 
@@ -105,6 +105,12 @@ object LauncherSymbolResolver {
     private const val K_APP_TRANS_GETTER_CLS = "app_trans.getter_cls"
     private const val K_APP_TRANS_GETTER_M = "app_trans.getter_m"
 
+    private const val K_BLUR_MODEL_CLS = "blur_model.cls"
+    private const val K_BLUR_MODEL_GET_PS = "blur_model.get_ps"
+    private const val K_BLUR_MODEL_SET_PS = "blur_model.set_ps"
+    private const val K_BLUR_MODEL_PS_FIELD = "blur_model.ps_field"
+    private const val K_BLUR_CTRL_CLS = "blur_ctrl.cls"
+
     private val ANCHOR_LAUNCHER_ICON_CACHE = "Launcher.IconCache"
     private val ANCHOR_CLEAR_MEM = "clearIconCacheBitmap"
     private val ANCHOR_SQL_WHERE = " = NULL WHERE "
@@ -156,6 +162,10 @@ object LauncherSymbolResolver {
 
     private val ANCHOR_ICON_UTILS = "Launcher.IconUtilities"
     private val ANCHOR_ICON_UTILS_BMP = "getViewBitmap width "
+
+    private val ANCHOR_BLUR_MODEL = "BlurModel"
+    private val ANCHOR_POWER_SAVE_TYPE = "power_save_type"
+    private val ANCHOR_BLUR_CTRL = "Launcher.BlurController"
 
     data class LauncherSymbols(
         val cacheHit: Boolean = false,
@@ -222,7 +232,14 @@ object LauncherSymbolResolver {
         val iconUtilitiesClass: Class<*>? = null,
         val getViewBitmapMethod: Method? = null,
         val appTransInterfaceClass: Class<*>? = null,
-        val appTransGetterMethod: Method? = null
+        val appTransGetterMethod: Method? = null,
+        val blurModelClass: Class<*>? = null,
+        val blurModelGetPowerSaveMethod: Method? = null,
+        val blurModelSetPowerSaveMethod: Method? = null,
+        val blurModelPowerSaveField: Field? = null,
+        val blurControllerClass: Class<*>? = null,
+        val blurControllerGetInstanceMethod: Method? = null,
+        val blurControllerGetModelMethod: Method? = null
     ) {
         fun resolvedCoreCount(): Int {
             val checks = listOf(
@@ -241,7 +258,9 @@ object LauncherSymbolResolver {
                 moodCubeReloadMethod, launcherLoadMgrReloadMethod, itemIconDrawableAlphaMethod, morphIconDrawableMethod,
                 cellSpanXField, iconCtrlPaddingMethod, folderStaticPreviewBgMethod, folderAnimMgrClass,
                 folderAnimStartRunnableClass, folderAnimHwLayerMethod, d0BaseScaleField, c0AnimDataClosedScaleField,
-                baseIconSnapshotMethod, originFolderSnapshotMethod, getViewBitmapMethod, appTransGetterMethod
+                baseIconSnapshotMethod, originFolderSnapshotMethod, getViewBitmapMethod, appTransGetterMethod,
+                blurModelGetPowerSaveMethod, blurModelSetPowerSaveMethod, blurModelPowerSaveField,
+                blurControllerGetModelMethod
             )
             return checks.count { it != null } +
                 (if (aarHolderFields.isNotEmpty()) 1 else 0) +
@@ -249,7 +268,7 @@ object LauncherSymbolResolver {
                 (if (folderAnimPreviewBgMethods.isNotEmpty()) 1 else 0)
         }
 
-        fun totalTargetCount(): Int = 31
+        fun totalTargetCount(): Int = 35
 
         fun summaryString(): String {
             return "resolved=${resolvedAllCount()}/${totalTargetCount()} " +
@@ -322,7 +341,8 @@ object LauncherSymbolResolver {
                 ANCHOR_D0_CLS, ANCHOR_D0_SCALE, ANCHOR_C0_ANIM_SCALE,
                 ANCHOR_BASE_INFO_PAD, ANCHOR_BASE_INFO_HOTSEAT,
                 ANCHOR_FOLDER_INFO_HELPER, ANCHOR_FOLDER_INFO_ERR,
-                ANCHOR_ICON_UTILS, ANCHOR_ICON_UTILS_BMP
+                ANCHOR_ICON_UTILS, ANCHOR_ICON_UTILS_BMP,
+                ANCHOR_BLUR_MODEL, ANCHOR_POWER_SAVE_TYPE, ANCHOR_BLUR_CTRL
             ),
             fieldTraceRules = listOf(
                 FieldTraceRule(
@@ -341,7 +361,8 @@ object LauncherSymbolResolver {
             ),
             staticFieldTypeDescriptors = setOf(AAR_IRM_DESCRIPTOR),
             methodNameExactLookup = setOf("isAppOpenOrCloseAnimationRunning"),
-            trackInnerClassesOfAnchorClasses = setOf(ANCHOR_FOLDER_ANIM)
+            trackInnerClassesOfAnchorClasses = setOf(ANCHOR_FOLDER_ANIM),
+            traceFieldWritesOfAnchorClasses = setOf(ANCHOR_BLUR_MODEL, ANCHOR_POWER_SAVE_TYPE)
         )
     }
 
@@ -689,6 +710,91 @@ object LauncherSymbolResolver {
             }
         }
 
+        // 14. BlurModel (m4.k) & BlurController (m4.j) — Power Saving Mode blur policy
+        val blurModelCandidateClasses = hits
+            .filter { it.matchedAnchors.contains(ANCHOR_BLUR_MODEL) && !it.className.contains('$') }
+            .map { it.className }
+            .distinct()
+        val powerSaveGetterHits = hits.filter {
+            !it.isStatic &&
+                !it.className.contains('$') &&
+                it.paramDescriptors.isEmpty() &&
+                it.returnDescriptor == "I" &&
+                it.matchedAnchors.contains(ANCHOR_POWER_SAVE_TYPE)
+        }
+        val blurModelCls = blurModelCandidateClasses.firstOrNull { cls ->
+            powerSaveGetterHits.any { it.className == cls }
+        } ?: blurModelCandidateClasses.firstOrNull()
+            ?: powerSaveGetterHits.firstOrNull { candidate ->
+                val clsDesc = "L${candidate.className.replace('.', '/')};"
+                val writes = scan.methodFieldWrites[candidate.className].orEmpty()
+                val fieldName = writes.firstOrNull {
+                    !it.isStatic &&
+                        it.methodName == candidate.methodName &&
+                        it.paramDescriptors.isEmpty() &&
+                        it.returnDescriptor == "I"
+                }?.writtenFields?.firstOrNull {
+                    it.declaringClassDescriptor == clsDesc && it.fieldTypeDescriptor == "I"
+                }?.fieldName
+                fieldName != null && writes.any { w ->
+                    !w.isStatic &&
+                        w.methodName != "<init>" &&
+                        w.paramDescriptors == listOf("I") &&
+                        w.returnDescriptor == "V" &&
+                        w.writtenFields.any { wf ->
+                            wf.declaringClassDescriptor == clsDesc &&
+                                wf.fieldName == fieldName &&
+                                wf.fieldTypeDescriptor == "I"
+                        }
+                }
+            }?.className
+            ?: powerSaveGetterHits.firstOrNull()?.className
+
+        if (blurModelCls != null) {
+            out[K_BLUR_MODEL_CLS] = blurModelCls
+            val blurModelDesc = "L${blurModelCls.replace('.', '/')};"
+            val getPsHit = powerSaveGetterHits.firstOrNull { it.className == blurModelCls }
+            if (getPsHit != null) {
+                out[K_BLUR_MODEL_GET_PS] = getPsHit.methodName
+                val classWrites = scan.methodFieldWrites[blurModelCls].orEmpty()
+                val psFieldName = classWrites.firstOrNull {
+                    !it.isStatic &&
+                        it.methodName == getPsHit.methodName &&
+                        it.paramDescriptors.isEmpty() &&
+                        it.returnDescriptor == "I"
+                }?.writtenFields?.firstOrNull {
+                    it.declaringClassDescriptor == blurModelDesc &&
+                        it.fieldTypeDescriptor == "I"
+                }?.fieldName
+                if (psFieldName != null) {
+                    out[K_BLUR_MODEL_PS_FIELD] = psFieldName
+                    val setPsHit = classWrites.firstOrNull {
+                        !it.isStatic &&
+                            it.methodName != "<init>" &&
+                            it.paramDescriptors == listOf("I") &&
+                            it.returnDescriptor == "V" &&
+                            it.writtenFields.any { wf ->
+                                wf.declaringClassDescriptor == blurModelDesc &&
+                                    wf.fieldName == psFieldName &&
+                                    wf.fieldTypeDescriptor == "I"
+                            }
+                    }
+                    if (setPsHit != null) {
+                        out[K_BLUR_MODEL_SET_PS] = setPsHit.methodName
+                    }
+                }
+            }
+        }
+
+        val blurCtrlCls = hits.firstOrNull {
+            it.matchedAnchors.contains(ANCHOR_BLUR_CTRL) && !it.className.contains('$')
+        }?.className ?: hits.firstOrNull {
+            it.matchedAnchors.contains(ANCHOR_BLUR_CTRL)
+        }?.className
+        if (blurCtrlCls != null) {
+            out[K_BLUR_CTRL_CLS] = blurCtrlCls
+        }
+
         return out
     }
 
@@ -969,6 +1075,31 @@ object LauncherSymbolResolver {
         val appTransGetterCls = loadClassOrNull(map[K_APP_TRANS_GETTER_CLS], cl)
         val appTransGetterMethod = findMethodOrNull(appTransGetterCls, map[K_APP_TRANS_GETTER_M])
 
+        // BlurModel & BlurController
+        val blurModelCls = loadClassOrNull(map[K_BLUR_MODEL_CLS], cl)
+        val blurModelGetPsMethod = findMethodOrNull(blurModelCls, map[K_BLUR_MODEL_GET_PS])
+        val blurModelSetPsMethod = findMethodOrNull(
+            blurModelCls,
+            map[K_BLUR_MODEL_SET_PS],
+            Int::class.javaPrimitiveType!!
+        )
+        val blurModelPsField = getFieldOrNull(blurModelCls, map[K_BLUR_MODEL_PS_FIELD])
+        val blurCtrlCls = loadClassOrNull(map[K_BLUR_CTRL_CLS], cl)
+        val blurCtrlGetInstMethod = blurCtrlCls?.declaredMethods?.firstOrNull { m ->
+            Modifier.isStatic(m.modifiers) &&
+                m.parameterCount == 0 &&
+                m.returnType == blurCtrlCls
+        }?.apply { isAccessible = true }
+        val blurCtrlGetModelMethod = if (blurCtrlCls != null && blurModelCls != null) {
+            blurCtrlCls.declaredMethods.firstOrNull { m ->
+                !Modifier.isStatic(m.modifiers) &&
+                    m.parameterCount == 0 &&
+                    m.returnType == blurModelCls
+            }?.apply { isAccessible = true }
+        } else {
+            null
+        }
+
         return LauncherSymbols(
             cacheHit = cacheHit,
             scanMs = scanMs,
@@ -1034,7 +1165,14 @@ object LauncherSymbolResolver {
             iconUtilitiesClass = iconUtilsCls,
             getViewBitmapMethod = getViewBitmapMethod,
             appTransInterfaceClass = appTransIfaceCls,
-            appTransGetterMethod = appTransGetterMethod
+            appTransGetterMethod = appTransGetterMethod,
+            blurModelClass = blurModelCls,
+            blurModelGetPowerSaveMethod = blurModelGetPsMethod,
+            blurModelSetPowerSaveMethod = blurModelSetPsMethod,
+            blurModelPowerSaveField = blurModelPsField,
+            blurControllerClass = blurCtrlCls,
+            blurControllerGetInstanceMethod = blurCtrlGetInstMethod,
+            blurControllerGetModelMethod = blurCtrlGetModelMethod
         )
     }
 

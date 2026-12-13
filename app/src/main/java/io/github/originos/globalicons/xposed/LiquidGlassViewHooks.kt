@@ -16,6 +16,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
 import android.os.SystemClock
+import android.provider.Settings
 import android.view.MotionEvent
 import android.view.PixelCopy
 import android.view.Surface
@@ -53,6 +54,9 @@ import kotlin.math.roundToInt
 object LiquidGlassViewHooks {
     private const val TAG = "OGIcons"
     private const val LAUNCHER_PACKAGE = "com.bbk.launcher2"
+    private const val POWER_SAVE_TYPE_SETTING = "power_save_type"
+    private const val POWER_SAVE_TYPE_NORMAL = 1
+    private const val POWER_SAVE_TYPE_LOW_POWER = 2
 
     private data class AppliedGlassState(
         val configSignature: String,
@@ -93,6 +97,10 @@ object LiquidGlassViewHooks {
         Collections.synchronizedSet(Collections.newSetFromMap(WeakHashMap()))
 
     private val inOriginFolderSnapshot = ThreadLocal<Boolean>()
+    private val bypassPowerSaveBlurHook = ThreadLocal<Boolean>()
+
+    @Volatile
+    private var blurModelInstanceRef: WeakReference<Any>? = null
 
     private val pixelCopyThread: HandlerThread by lazy {
         HandlerThread("OGIconsPixelCopy").apply { start() }
@@ -163,6 +171,11 @@ object LiquidGlassViewHooks {
     private var animBoostClearAlphaDirtyMethod: Method? = null
 
     // Unobfuscated / resolved Launcher View reflection handles
+    private var cachedItemIconClass: Class<*>? = null
+    private var baseDragViewClass: Class<*>? = null
+    private var baseDragViewGetOriginViewMethod: Method? = null
+    private var baseDragViewGetBitmapMethod: Method? = null
+    private var baseDragViewGetBlurSizeOutlineMethod: Method? = null
     private var itemIconGetInfoMethod: Method? = null
     private var itemIconGetCellAndSpanMethod: Method? = null
     private var cellSpanFallbackXField: Field? = null
@@ -219,6 +232,7 @@ object LiquidGlassViewHooks {
         symbolsRef = symbols
         resolveViewMaterialReflection()
         resolveLauncherViewReflection(cl, symbols)
+        installPowerSaveBlurHooks(symbols)
 
         val itemIconClass = XposedHelpers.findClassIfExists(
             "com.bbk.launcher2.icon.ItemIcon",
@@ -237,14 +251,15 @@ object LiquidGlassViewHooks {
             "com.bbk.launcher2.folder.OriginFolderCustomItemIcon",
             cl
         )
+        val dragViewClass = baseDragViewClass
 
         // Hook View attach/detach/layout once at android.view.View level (avoids subclass
-        // NoSuchMethodError warnings and catches all icon/folder subclasses uniformly).
+        // NoSuchMethodError warnings and catches all icon/folder/drag subclasses uniformly).
         hookMethodSafe(View::class.java, "onAttachedToWindow") {
             object : XC_MethodHook() {
                 override fun afterHookedMethod(param: MethodHookParam) {
                     val view = param.thisObject as? View ?: return
-                    if (!isTrackedGlassCandidate(view, itemIconClass, previewContainerClass, customItemIconClass)) {
+                    if (!isTrackedGlassCandidate(view, itemIconClass, previewContainerClass, customItemIconClass, dragViewClass)) {
                         return
                     }
                     scheduleViewSync(view, cl)
@@ -256,14 +271,16 @@ object LiquidGlassViewHooks {
             object : XC_MethodHook() {
                 override fun beforeHookedMethod(param: MethodHookParam) {
                     val view = param.thisObject as? View ?: return
-                    if (!isTrackedGlassCandidate(view, itemIconClass, previewContainerClass, customItemIconClass)) {
+                    if (!isTrackedGlassCandidate(view, itemIconClass, previewContainerClass, customItemIconClass, dragViewClass)) {
                         return
                     }
                     lastMiniGlassAlpha.remove(view)
                     suppressedMiniAnimViews.remove(view)
                     viewAlphaHiddenIcons.remove(view)
                     glassSnapshotCache.remove(view)
-                    clearGlassFromView(view)
+                    if (!isDragView(view) || trackedViews[view]?.applied == true) {
+                        clearGlassFromView(view)
+                    }
                     trackedViews.remove(view)
                 }
             }
@@ -280,7 +297,7 @@ object LiquidGlassViewHooks {
             object : XC_MethodHook() {
                 override fun afterHookedMethod(param: MethodHookParam) {
                     val view = param.thisObject as? View ?: return
-                    if (!isTrackedGlassCandidate(view, itemIconClass, previewContainerClass, customItemIconClass)) {
+                    if (!isTrackedGlassCandidate(view, itemIconClass, previewContainerClass, customItemIconClass, dragViewClass)) {
                         return
                     }
                     scheduleViewSync(view, cl)
@@ -714,15 +731,113 @@ object LiquidGlassViewHooks {
         }
     }
 
+    private fun installPowerSaveBlurHooks(symbols: LauncherSymbols?) {
+        val getPs = symbols?.blurModelGetPowerSaveMethod
+        val setPs = symbols?.blurModelSetPowerSaveMethod
+        val psField = symbols?.blurModelPowerSaveField
+
+        if (getPs != null) {
+            hookResolvedMethodSafe(getPs, "BlurModel.getPowerSaveType") {
+                object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        val model = param.thisObject ?: return
+                        blurModelInstanceRef = WeakReference(model)
+                        if ((param.result as? Int) != POWER_SAVE_TYPE_LOW_POWER) return
+                        val ctx = AndroidAppHelper.currentApplication() ?: return
+                        val config = ConfigReader.getSnapshot(ctx)
+                        if (!config.enabled || config.mode != IconMode.LIQUID_GLASS) return
+                        try {
+                            psField?.setInt(model, POWER_SAVE_TYPE_NORMAL)
+                        } catch (_: Throwable) {
+                        }
+                        param.result = POWER_SAVE_TYPE_NORMAL
+                    }
+                }
+            }
+        }
+
+        if (setPs != null) {
+            hookResolvedMethodSafe(setPs, "BlurModel.setPowerSaveType") {
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        val model = param.thisObject ?: return
+                        blurModelInstanceRef = WeakReference(model)
+                        if (bypassPowerSaveBlurHook.get() == true) return
+                        if ((param.args.getOrNull(0) as? Int) != POWER_SAVE_TYPE_LOW_POWER) return
+                        val ctx = AndroidAppHelper.currentApplication() ?: return
+                        val config = ConfigReader.getSnapshot(ctx)
+                        if (!config.enabled || config.mode != IconMode.LIQUID_GLASS) return
+                        param.args[0] = POWER_SAVE_TYPE_NORMAL
+                    }
+                }
+            }
+        }
+    }
+
+    private fun resolveLiveBlurModel(): Any? {
+        blurModelInstanceRef?.get()?.let { return it }
+        val syms = symbolsRef ?: return null
+        val getCtrl = syms.blurControllerGetInstanceMethod ?: return null
+        return try {
+            val ctrl = getCtrl.invoke(null) ?: return null
+            val model = syms.blurControllerGetModelMethod?.invoke(ctrl) ?: run {
+                val modelCls = syms.blurModelClass ?: return@run null
+                ctrl.javaClass.declaredFields.firstOrNull { f ->
+                    !Modifier.isStatic(f.modifiers) && f.type == modelCls
+                }?.apply { isAccessible = true }?.get(ctrl)
+            }
+            if (model != null) {
+                blurModelInstanceRef = WeakReference(model)
+            }
+            model
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun syncPowerSaveBlurPolicy(ctx: Context?, config: ModuleConfig?) {
+        if (ctx == null) return
+        val syms = symbolsRef ?: return
+        val setPs = syms.blurModelSetPowerSaveMethod ?: return
+        val psField = syms.blurModelPowerSaveField ?: return
+        val model = resolveLiveBlurModel() ?: return
+        try {
+            val realType = Settings.System.getInt(
+                ctx.contentResolver,
+                POWER_SAVE_TYPE_SETTING,
+                POWER_SAVE_TYPE_NORMAL
+            )
+            val wantLiquidGlass = config != null && config.enabled && config.mode == IconMode.LIQUID_GLASS
+            val desired = if (wantLiquidGlass && realType == POWER_SAVE_TYPE_LOW_POWER) {
+                POWER_SAVE_TYPE_NORMAL
+            } else {
+                realType
+            }
+            val current = psField.getInt(model)
+            if (current != desired) {
+                bypassPowerSaveBlurHook.set(true)
+                try {
+                    setPs.invoke(model, desired)
+                } finally {
+                    bypassPowerSaveBlurHook.set(false)
+                }
+            }
+        } catch (t: Throwable) {
+            XposedBridge.log("$TAG: syncPowerSaveBlurPolicy failed: ${t.message}")
+        }
+    }
+
     private fun isTrackedGlassCandidate(
         view: View,
         itemIconClass: Class<*>,
         previewContainerClass: Class<*>?,
-        customItemIconClass: Class<*>?
+        customItemIconClass: Class<*>?,
+        dragViewClass: Class<*>?
     ): Boolean {
         return itemIconClass.isInstance(view) ||
             (previewContainerClass != null && previewContainerClass.isInstance(view)) ||
-            (customItemIconClass != null && customItemIconClass.isInstance(view))
+            (customItemIconClass != null && customItemIconClass.isInstance(view)) ||
+            (dragViewClass != null && dragViewClass.isInstance(view))
     }
 
     fun refreshAllAttachedViews(cl: ClassLoader) {
@@ -736,6 +851,7 @@ object LiquidGlassViewHooks {
                 }
             }
             val config = ctx?.let { ConfigReader.getSnapshot(it) }
+            syncPowerSaveBlurPolicy(ctx, config)
             if (config == null || !config.enabled || config.mode != IconMode.LIQUID_GLASS) {
                 restoreAllViewAlphaHiddenIcons()
             }
@@ -781,7 +897,9 @@ object LiquidGlassViewHooks {
         val config = ConfigReader.getSnapshot(ctx)
 
         if (!config.enabled || config.mode != IconMode.LIQUID_GLASS || view.visibility == View.GONE) {
-            clearIfApplied(view)
+            if (!isDragView(view) || trackedViews[view]?.applied == true) {
+                clearIfApplied(view)
+            }
             return
         }
 
@@ -792,6 +910,11 @@ object LiquidGlassViewHooks {
         val glassColors = PaletteResolver.resolveLiquidGlass(LightContextHelper.pinLight(ctx), config)
         val sig = buildGlassSignature(config, glassColors)
         view.rootView?.let { activeLauncherRootRef = WeakReference(it) }
+
+        if (isDragView(view)) {
+            syncDragViewOnMainThread(view, viewW, viewH, glassColors, sig)
+            return
+        }
 
         if (isFolderPreviewContainerView(view)) {
             if (viewW < 48 || viewH < 48) {
@@ -1005,6 +1128,128 @@ object LiquidGlassViewHooks {
             if (!isInsideOriginFolderMain(view)) {
                 scheduleIdleSurfaceCapture(380L)
             }
+        }
+    }
+
+    private fun syncDragViewOnMainThread(
+        dragView: View,
+        viewW: Int,
+        viewH: Int,
+        glassColors: LiquidGlassColors,
+        sig: String
+    ) {
+        val originView = readDragOriginView(dragView) ?: return
+        val itemIconCls = cachedItemIconClass ?: return
+        // Only apply to dragged app/icon views; leave folders/widgets to Launcher's native blur.
+        if (!itemIconCls.isInstance(originView)) return
+        val originState = trackedViews[originView]
+        if (originState == null || !originState.applied) {
+            clearIfApplied(dragView)
+            return
+        }
+
+        val region = resolveDragViewGlassRect(dragView, viewW, viewH, originView, originState)
+        val rectW = region.width()
+        val rectH = region.height()
+        if (rectW < 32f || rectH < 32f) {
+            clearIfApplied(dragView)
+            return
+        }
+        val cornerRadius = originState.cornerRadius
+        val prev = trackedViews[dragView]
+        if (prev != null && prev.applied && prev.configSignature == sig &&
+            LiquidGlassMath.isSubstantiallySameRect(
+                prev.left, prev.top, prev.right, prev.bottom,
+                region.left, region.top, region.right, region.bottom
+            ) &&
+            abs(prev.cornerRadius - cornerRadius) <= 0.75f
+        ) {
+            return
+        }
+        val resetFirst = prev != null && prev.applied && prev.configSignature != sig
+        val ok = applyNativeLiquidGlass(dragView, region, cornerRadius, glassColors, resetFirst)
+        if (ok) {
+            trackedViews[dragView] = AppliedGlassState(
+                configSignature = sig,
+                left = region.left,
+                top = region.top,
+                right = region.right,
+                bottom = region.bottom,
+                cornerRadius = cornerRadius,
+                applied = true
+            )
+        }
+    }
+
+    private fun resolveDragViewGlassRect(
+        dragView: View,
+        viewW: Int,
+        viewH: Int,
+        originView: View,
+        originState: AppliedGlassState
+    ): RectF {
+        val vw = viewW.toFloat()
+        val vh = viewH.toFloat()
+        val tileW = (originState.right - originState.left).coerceIn(32f, vw)
+        val tileH = (originState.bottom - originState.top).coerceIn(32f, vh)
+        val blurPad = try {
+            ((baseDragViewGetBlurSizeOutlineMethod?.invoke(dragView) as? Int) ?: 0).coerceAtLeast(0).toFloat()
+        } catch (_: Throwable) {
+            0f
+        }
+        val halfBlur = blurPad * 0.5f
+
+        var left: Float
+        var top: Float
+        if (originView.width > 0 && originView.height > 0 &&
+            abs(vw - (originView.width + blurPad)) <= 8f &&
+            abs(vh - (originView.height + blurPad)) <= 8f
+        ) {
+            left = originState.left + halfBlur
+            top = originState.top + halfBlur
+        } else {
+            left = (vw - tileW) * 0.5f
+            top = if (vh <= tileH + blurPad + 12f) {
+                (vh - tileH) * 0.5f
+            } else {
+                originState.top + halfBlur
+            }
+        }
+        left = left.coerceIn(0f, (vw - tileW).coerceAtLeast(0f))
+        top = top.coerceIn(0f, (vh - tileH).coerceAtLeast(0f))
+
+        val dragBmp = try {
+            baseDragViewGetBitmapMethod?.invoke(dragView) as? Bitmap
+        } catch (_: Throwable) {
+            null
+        }
+        if (dragBmp != null && !dragBmp.isRecycled && dragBmp.width == viewW && dragBmp.height == viewH) {
+            val bounds = measureAnyAlphaBounds(dragBmp)
+            if (bounds != null && bounds.width() <= tileW + 8f && bounds.height() <= tileH + 8f) {
+                val outOfRect = bounds.left < left - 4f ||
+                    bounds.right > left + tileW + 4f ||
+                    bounds.top < top - 4f ||
+                    bounds.bottom > top + tileH + 4f
+                if (outOfRect) {
+                    left = (bounds.exactCenterX() - tileW * 0.5f).coerceIn(0f, (vw - tileW).coerceAtLeast(0f))
+                    top = (bounds.exactCenterY() - tileH * 0.5f).coerceIn(0f, (vh - tileH).coerceAtLeast(0f))
+                }
+            }
+        }
+
+        return RectF(left, top, (left + tileW).coerceAtMost(vw), (top + tileH).coerceAtMost(vh))
+    }
+
+    private fun isDragView(view: View): Boolean {
+        val cls = baseDragViewClass ?: return false
+        return cls.isInstance(view)
+    }
+
+    private fun readDragOriginView(dragView: View): View? {
+        return try {
+            baseDragViewGetOriginViewMethod?.invoke(dragView) as? View
+        } catch (_: Throwable) {
+            null
         }
     }
 
@@ -1939,7 +2184,7 @@ object LiquidGlassViewHooks {
         for ((v, st) in snapshotViews) {
             if (!v.isAttachedToWindow || !v.isShown || v.alpha < 0.99f) continue
             if (abs(v.scaleX - 1f) > 0.02f || abs(v.scaleY - 1f) > 0.02f) continue
-            if (isInsideOriginFolderMain(v)) continue
+            if (isDragView(v) || isInsideOriginFolderMain(v)) continue
 
             if (isFolderClickIconView(v) || isFolderPreviewContainerView(v)) {
                 findAncestorOriginFolderIcon(v)?.let { parentFolders.add(it) }
@@ -1984,7 +2229,7 @@ object LiquidGlassViewHooks {
         for ((v, st) in snapshotViews) {
             if (!v.isAttachedToWindow || !v.isShown || v.alpha < 0.99f) continue
             if (abs(v.scaleX - 1f) > 0.02f || abs(v.scaleY - 1f) > 0.02f) continue
-            if (!isInsideOriginFolderMain(v)) continue
+            if (isDragView(v) || !isInsideOriginFolderMain(v)) continue
             surfaceRectOfGlassState(v, st, surfW, surfH)?.let { targets.add(v to it) }
         }
         if (targets.isEmpty()) return
@@ -2824,8 +3069,22 @@ object LiquidGlassViewHooks {
     private fun resolveLauncherViewReflection(cl: ClassLoader, symbols: LauncherSymbols?) {
         try {
             val itemIconClass = Class.forName("com.bbk.launcher2.icon.ItemIcon", false, cl)
+            cachedItemIconClass = itemIconClass
             itemIconGetInfoMethod = findMethodOrNull(itemIconClass, "getInfo")
             itemIconGetCellAndSpanMethod = findMethodOrNull(itemIconClass, "getCellAndSpan")
+        } catch (_: Throwable) {
+        }
+
+        try {
+            val dragCls = Class.forName(
+                "com.bbk.launcher2.launcherCommon.ui.dragndrop.BaseDragView",
+                false,
+                cl
+            )
+            baseDragViewClass = dragCls
+            baseDragViewGetOriginViewMethod = findMethodOrNull(dragCls, "getOriginView")
+            baseDragViewGetBitmapMethod = findMethodOrNull(dragCls, "getBitmap")
+            baseDragViewGetBlurSizeOutlineMethod = findMethodOrNull(dragCls, "getBlurSizeOutline")
         } catch (_: Throwable) {
         }
 
