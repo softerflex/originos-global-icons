@@ -596,7 +596,53 @@ object LiquidGlassRenderer {
     }
 
     /**
-     * Lightweight translucent software Liquid Glass fallback tile drawn behind flying `IconWindow`
+     * Opaque frosted Liquid Glass fallback card for standalone `IconWindow` snapshots when BOTH
+     * live RAM and disk `PixelCopy` caches are cold (e.g., first launch right after install or
+     * wallpaper change).
+     *
+     * Must remain fully opaque (`alpha = 255`) inside the rounded card with a restrained rim so
+     * OriginOS `IconControllerUtils.createClampedBitmap2` (which clamps top/bottom border rows
+     * behind `origBmp` during portrait-to-icon morphs) never creates horizontal white-stripe seams.
+     */
+    fun drawIconWindowFallbackTile(
+        canvas: Canvas,
+        bounds: RectF,
+        cornerRadius: Float,
+        glassColors: LiquidGlassColors
+    ) {
+        val minor = min(bounds.width(), bounds.height()).coerceAtLeast(1f)
+        val radius = cornerRadius.coerceIn(0f, minor * 0.50f)
+
+        val topOpaque = (0xFF shl 24) or (glassColors.staticPlateTopArgb and 0x00FFFFFF)
+        val bottomOpaque = (0xFF shl 24) or (glassColors.staticPlateBottomArgb and 0x00FFFFFF)
+        val basePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            shader = LinearGradient(
+                bounds.left, bounds.top, bounds.right, bounds.bottom,
+                topOpaque,
+                bottomOpaque,
+                Shader.TileMode.CLAMP
+            )
+        }
+        canvas.drawRoundRect(bounds, radius, radius, basePaint)
+
+        val sheenPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            shader = RadialGradient(
+                bounds.left + bounds.width() * 0.24f,
+                bounds.top + bounds.height() * 0.18f,
+                minor * 0.85f,
+                intArrayOf(0x28FFFFFF, 0x0AFFFFFF, 0x00FFFFFF),
+                floatArrayOf(0f, 0.45f, 1f),
+                Shader.TileMode.CLAMP
+            )
+        }
+        canvas.drawRoundRect(bounds, radius, radius, sheenPaint)
+
+        val strokeW = (minor * 0.018f).coerceIn(1.5f, 2.5f)
+        drawSoftSpecularGlassRim(canvas, bounds, radius, strokeW, glassColors.strokeLightColor)
+    }
+
+    /**
+     * Lightweight translucent software Liquid Glass fallback tile drawn behind folder internal
      * glyphs whenever a live `PixelCopy` GPU snapshot is not yet cached (cold cache).
      */
     fun drawTranslucentGlassTile(
@@ -609,9 +655,9 @@ object LiquidGlassRenderer {
         val radius = cornerRadius.coerceIn(0f, minor * 0.50f)
 
         val baseFillArgb = if (glassColors.isClearWhite) {
-            0x30E6E6E6
+            0x28DCE6F2
         } else {
-            val alpha = (glassColors.glassTintOpacity * 0.72f * 255f).roundToInt().coerceIn(36, 130)
+            val alpha = (glassColors.glassTintOpacity * 0.65f * 255f).roundToInt().coerceIn(32, 118)
             (alpha shl 24) or (glassColors.glassTintRgb and 0x00FFFFFF)
         }
         val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -624,15 +670,47 @@ object LiquidGlassRenderer {
                 bounds.left + bounds.width() * 0.22f,
                 bounds.top + bounds.height() * 0.16f,
                 minor * 0.85f,
-                intArrayOf(0x30FFFFFF, 0x0CFFFFFF, 0x00FFFFFF),
+                intArrayOf(0x26FFFFFF, 0x08FFFFFF, 0x00FFFFFF),
                 floatArrayOf(0f, 0.45f, 1f),
                 Shader.TileMode.CLAMP
             )
         }
         canvas.drawRoundRect(bounds, radius, radius, sheenPaint)
 
-        val strokeW = (minor * 0.028f).coerceIn(2.0f, 4.2f)
-        drawSpecularGlassRim(canvas, bounds, radius, strokeW, glassColors.strokeLightColor)
+        val strokeW = (minor * 0.022f).coerceIn(1.6f, 3.0f)
+        drawSoftSpecularGlassRim(canvas, bounds, radius, strokeW, glassColors.strokeLightColor)
+    }
+
+    private fun drawSoftSpecularGlassRim(
+        canvas: Canvas,
+        bounds: RectF,
+        cornerRadius: Float,
+        strokeWidth: Float,
+        strokeLightColor: Int
+    ) {
+        val inset = strokeWidth / 2f
+        val strokeRect = RectF(
+            bounds.left + inset,
+            bounds.top + inset,
+            bounds.right - inset,
+            bounds.bottom - inset
+        )
+        val rimRgb = strokeLightColor and 0x00FFFFFF
+        val rimStrong = (0x7A shl 24) or rimRgb
+        val rimSoft = (0x1E shl 24) or rimRgb
+        val rimMid = (0x54 shl 24) or rimRgb
+        val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            this.strokeWidth = strokeWidth
+            shader = LinearGradient(
+                strokeRect.left, strokeRect.top, strokeRect.right, strokeRect.bottom,
+                intArrayOf(rimStrong, rimSoft, rimSoft, rimMid),
+                floatArrayOf(0f, 0.36f, 0.66f, 1f),
+                Shader.TileMode.CLAMP
+            )
+        }
+        val innerR = (cornerRadius - inset).coerceAtLeast(0f)
+        canvas.drawRoundRect(strokeRect, innerR, innerR, rimPaint)
     }
 
     private fun drawSpecularGlassRim(

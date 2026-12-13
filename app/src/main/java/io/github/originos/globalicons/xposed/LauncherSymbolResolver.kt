@@ -30,7 +30,7 @@ object LauncherSymbolResolver {
 
     private const val TAG = "OGIcons"
     private const val CACHE_FILE_NAME = "og_icons_symbols_v2.props"
-    private const val CACHE_SCHEMA = "v2"
+    private const val CACHE_SCHEMA = "v3"
     private const val AAR_IRM_CLASS = "com.example.iconredrawmanager.IconRedrawManager"
     private const val AAR_IRM_DESCRIPTOR = "Lcom/example/iconredrawmanager/IconRedrawManager;"
 
@@ -239,9 +239,9 @@ object LauncherSymbolResolver {
                 tfColorsMethod, morphScaleBitmapMethod, deformMgrGetInstanceMethod, deformMgrCornerRadiusMethod,
                 dynamicClockCreateMethod, dynamicClockReleaseMethod, clockStructDialField, clockStructHourDrawableField,
                 moodCubeReloadMethod, launcherLoadMgrReloadMethod, itemIconDrawableAlphaMethod, morphIconDrawableMethod,
-                iconCtrlPaddingMethod, folderStaticPreviewBgMethod, folderAnimMgrClass, folderAnimStartRunnableClass,
-                folderAnimHwLayerMethod, d0BaseScaleField, c0AnimDataClosedScaleField, baseIconSnapshotMethod,
-                originFolderSnapshotMethod, getViewBitmapMethod, appTransGetterMethod
+                cellSpanXField, iconCtrlPaddingMethod, folderStaticPreviewBgMethod, folderAnimMgrClass,
+                folderAnimStartRunnableClass, folderAnimHwLayerMethod, d0BaseScaleField, c0AnimDataClosedScaleField,
+                baseIconSnapshotMethod, originFolderSnapshotMethod, getViewBitmapMethod, appTransGetterMethod
             )
             return checks.count { it != null } +
                 (if (aarHolderFields.isNotEmpty()) 1 else 0) +
@@ -249,7 +249,7 @@ object LauncherSymbolResolver {
                 (if (folderAnimPreviewBgMethods.isNotEmpty()) 1 else 0)
         }
 
-        fun totalTargetCount(): Int = 30
+        fun totalTargetCount(): Int = 31
 
         fun summaryString(): String {
             return "resolved=${resolvedAllCount()}/${totalTargetCount()} " +
@@ -658,12 +658,19 @@ object LauncherSymbolResolver {
             out[K_FOLDER_INFO_SNAP_M] = it.methodName
         }
 
-        hits.firstOrNull {
+        val iconUtilsHit = hits.firstOrNull {
+            it.isStatic &&
+                it.matchedAnchors.contains(ANCHOR_ICON_UTILS) &&
+                it.matchedAnchors.contains(ANCHOR_ICON_UTILS_BMP) &&
+                it.paramDescriptors == listOf("Landroid/view/View;", "I", "I") &&
+                it.returnDescriptor == "Landroid/graphics/Bitmap;"
+        } ?: hits.firstOrNull {
             it.isStatic &&
                 it.matchedAnchors.contains(ANCHOR_ICON_UTILS_BMP) &&
                 it.paramDescriptors == listOf("Landroid/view/View;", "I", "I") &&
                 it.returnDescriptor == "Landroid/graphics/Bitmap;"
-        }?.let {
+        }
+        iconUtilsHit?.let {
             out[K_ICON_UTILS_CLS] = it.className
             out[K_ICON_UTILS_BITMAP_M] = it.methodName
         }
@@ -1176,12 +1183,16 @@ object LauncherSymbolResolver {
         }
     }
 
-    private fun getFieldOrNull(clazz: Class<*>?, name: String?): Field? {
+    internal fun getFieldOrNull(clazz: Class<*>?, name: String?): Field? {
         if (clazz == null || name.isNullOrBlank()) return null
-        return try {
-            clazz.getDeclaredField(name).apply { isAccessible = true }
-        } catch (_: Throwable) {
-            null
+        var cur: Class<*>? = clazz
+        while (cur != null && cur != Any::class.java) {
+            try {
+                return cur.getDeclaredField(name).apply { isAccessible = true }
+            } catch (_: Throwable) {
+            }
+            cur = cur.superclass
         }
+        return null
     }
 }

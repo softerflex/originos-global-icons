@@ -160,6 +160,7 @@ object LiquidGlassViewHooks {
     private var animBoostGetInstanceMethod: Method? = null
     private var animBoostGetLooperMethod: Method? = null
     private var animBoostSetViewAlphaMethod: Method? = null
+    private var animBoostClearAlphaDirtyMethod: Method? = null
 
     // Unobfuscated / resolved Launcher View reflection handles
     private var itemIconGetInfoMethod: Method? = null
@@ -183,6 +184,10 @@ object LiquidGlassViewHooks {
     private val c0D0FieldCache = ConcurrentHashMap<Class<*>, Field?>()
 
     private const val TOUCH_CAPTURE_FRESH_MS = 600L
+    private const val MAX_IDLE_CAPTURE_RETRIES = 8
+
+    @Volatile
+    private var idleCaptureRetryCount = 0
 
     private val idleCaptureRunnable = Runnable {
         captureIdleSurfaceNow()
@@ -724,6 +729,12 @@ object LiquidGlassViewHooks {
         mainHandler.post {
             glassSnapshotCache.clear()
             val ctx = AndroidAppHelper.currentApplication()
+            if (ctx != null) {
+                val diskDir = GlassSnapshotDiskCache.resolveCacheDir(ctx)
+                pixelCopyHandler.post {
+                    GlassSnapshotDiskCache.clearAll(diskDir)
+                }
+            }
             val config = ctx?.let { ConfigReader.getSnapshot(it) }
             if (config == null || !config.enabled || config.mode != IconMode.LIQUID_GLASS) {
                 restoreAllViewAlphaHiddenIcons()
@@ -1712,6 +1723,9 @@ object LiquidGlassViewHooks {
         } else {
             if (viewAlphaHiddenIcons.remove(view)) {
                 setAsyncViewAlpha(view, 1.0f)
+                if (viewAlphaHiddenIcons.isEmpty() && !isOriginFolderOpen()) {
+                    scheduleIdleSurfaceCapture(350L)
+                }
             }
         }
     }
@@ -1753,6 +1767,11 @@ object LiquidGlassViewHooks {
                     View::class.java,
                     Float::class.javaPrimitiveType!!
                 )
+                animBoostClearAlphaDirtyMethod = findMethodOrNull(
+                    cls,
+                    "clearAlphaDirty",
+                    View::class.java
+                )
             } catch (_: Throwable) {
             } finally {
                 animBoostResolved = true
@@ -1763,22 +1782,35 @@ object LiquidGlassViewHooks {
     private fun setAsyncViewAlpha(view: View, alpha: Float) {
         val clamped = alpha.coerceIn(0f, 1f)
         resolveAnimBoostReflection()
+        var boostApplied = false
         try {
-            val boost = animBoostGetInstanceMethod?.invoke(null)
-            val animLooper = boost?.let { animBoostGetLooperMethod?.invoke(it) as? Looper }
-            val myLooper = Looper.myLooper()
-            if (animLooper != null && myLooper === animLooper && animBoostSetViewAlphaMethod != null) {
-                animBoostSetViewAlphaMethod!!.invoke(null, view, clamped)
-                return
+            val res = animBoostSetViewAlphaMethod?.invoke(null, view, clamped)
+            boostApplied = (res as? Boolean) ?: (animBoostSetViewAlphaMethod != null)
+        } catch (_: Throwable) {
+        }
+
+        if (clamped >= 0.999f) {
+            val restoreOnMain = Runnable {
+                try {
+                    view.alpha = 1.0f
+                    animBoostClearAlphaDirtyMethod?.invoke(null, view)
+                    view.invalidate()
+                } catch (_: Throwable) {
+                }
             }
-            if (myLooper === Looper.getMainLooper()) {
+            if (Looper.myLooper() === Looper.getMainLooper()) {
+                restoreOnMain.run()
+            } else {
+                mainHandler.post(restoreOnMain)
+            }
+            return
+        }
+
+        if (!boostApplied) {
+            if (Looper.myLooper() === Looper.getMainLooper()) {
                 view.alpha = clamped
             } else {
                 mainHandler.post { view.alpha = clamped }
-            }
-        } catch (_: Throwable) {
-            if (Looper.myLooper() === Looper.getMainLooper()) {
-                view.alpha = clamped
             }
         }
     }
@@ -1859,7 +1891,10 @@ object LiquidGlassViewHooks {
         return Rect(l, t, r, b)
     }
 
-    private fun scheduleIdleSurfaceCapture(delayMs: Long) {
+    private fun scheduleIdleSurfaceCapture(delayMs: Long, isRetry: Boolean = false) {
+        if (!isRetry) {
+            idleCaptureRetryCount = 0
+        }
         mainHandler.removeCallbacks(idleCaptureRunnable)
         mainHandler.postDelayed(idleCaptureRunnable, delayMs)
     }
@@ -1875,12 +1910,18 @@ object LiquidGlassViewHooks {
         val ctx = rootView.context ?: AndroidAppHelper.currentApplication() ?: return
         val config = ConfigReader.getSnapshot(ctx)
         if (!config.enabled || config.mode != IconMode.LIQUID_GLASS) return
-        if (isAppTransitionRunning() || viewAlphaHiddenIcons.isNotEmpty() || isOriginFolderOpen()) return
-
+        if (isOriginFolderOpen()) return
         val dragLayer = activeDragLayerRef?.get()
-        if (dragLayer != null && (abs(dragLayer.scaleX - 1f) > 0.02f || abs(dragLayer.scaleY - 1f) > 0.02f)) {
+        val dragLayerScaled = dragLayer != null &&
+            (abs(dragLayer.scaleX - 1f) > 0.02f || abs(dragLayer.scaleY - 1f) > 0.02f)
+        if (isAppTransitionRunning() || viewAlphaHiddenIcons.isNotEmpty() || dragLayerScaled) {
+            if (idleCaptureRetryCount < MAX_IDLE_CAPTURE_RETRIES) {
+                idleCaptureRetryCount++
+                scheduleIdleSurfaceCapture(420L, isRetry = true)
+            }
             return
         }
+        idleCaptureRetryCount = 0
 
         val surfW = rootView.width
         val surfH = rootView.height
@@ -2010,6 +2051,52 @@ object LiquidGlassViewHooks {
         requestBatchPixelCopy(surface, folderRect, targets, sig)
     }
 
+    private fun buildDiskKeyForCapturedView(
+        view: View,
+        width: Int,
+        height: Int,
+        sig: String,
+        wallpaperId: Int
+    ): String? {
+        if (view.javaClass.name.contains("OriginFolderIcon")) {
+            val childPkgs = extractOriginFolderChildPackages(view)
+            if (childPkgs.isEmpty()) return null
+            return GlassSnapshotDiskCache.buildFolderCacheKey(
+                childPackages = childPkgs,
+                width = width,
+                height = height,
+                configSignature = sig,
+                wallpaperId = wallpaperId
+            )
+        }
+        if (isInsideOriginFolderMain(view)) return null
+        val pkg = extractPackageName(view) ?: return null
+        return GlassSnapshotDiskCache.buildIconCacheKey(
+            packageName = pkg,
+            isFolderClickIcon = isFolderClickIconView(view),
+            width = width,
+            height = height,
+            configSignature = sig,
+            wallpaperId = wallpaperId
+        )
+    }
+
+    private fun extractOriginFolderChildPackages(folderIcon: View): List<String> {
+        val container = try {
+            originFolderGetContainerMethod?.invoke(folderIcon) as? ViewGroup
+        } catch (_: Throwable) {
+            null
+        } ?: return emptyList()
+        val pkgs = ArrayList<String>(6)
+        for (i in 0 until container.childCount) {
+            val child = container.getChildAt(i) ?: continue
+            if (isFolderClickIconView(child)) {
+                extractPackageName(child)?.let { pkgs.add(it) }
+            }
+        }
+        return pkgs
+    }
+
     private fun requestBatchPixelCopy(
         surface: Surface,
         srcRect: Rect,
@@ -2023,6 +2110,18 @@ object LiquidGlassViewHooks {
             Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         } catch (_: Throwable) {
             return
+        }
+        val appCtx = targets.firstOrNull()?.first?.context ?: AndroidAppHelper.currentApplication()
+        val diskDir = appCtx?.let { GlassSnapshotDiskCache.resolveCacheDir(it) }
+        val wallpaperId = appCtx?.let { GlassSnapshotDiskCache.readWallpaperId(it) } ?: -1
+        // Precompute disk keys on main thread where View hierarchy access is safe
+        val targetDiskKeys = HashMap<View, String>(targets.size)
+        if (diskDir != null) {
+            for ((view, rect) in targets) {
+                buildDiskKeyForCapturedView(view, rect.width(), rect.height(), sig, wallpaperId)?.let {
+                    targetDiskKeys[view] = it
+                }
+            }
         }
         val nowMs = SystemClock.uptimeMillis()
         val nowWallMs = System.currentTimeMillis()
@@ -2052,6 +2151,10 @@ object LiquidGlassViewHooks {
                                         capturedAtMs = nowMs,
                                         capturedWallTimeMs = nowWallMs
                                     )
+                                    val dKey = targetDiskKeys[view]
+                                    if (diskDir != null && dKey != null) {
+                                        GlassSnapshotDiskCache.saveIfNeeded(diskDir, dKey, crop, nowWallMs)
+                                    }
                                 } else {
                                     crop.recycle()
                                 }
@@ -2101,7 +2204,10 @@ object LiquidGlassViewHooks {
 
         val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(out)
-        val snap = glassSnapshotCache[view]
+        var snap = glassSnapshotCache[view]
+        if (snap == null || snap.bitmap.isRecycled || snap.configSignature != sig) {
+            snap = tryHydrateIconDiskSnapshot(view, state, ctx, sig)
+        }
         if (snap != null && !snap.bitmap.isRecycled && snap.configSignature == sig) {
             val nowWallMs = System.currentTimeMillis()
             val refreshedSnap = if (
@@ -2124,10 +2230,74 @@ object LiquidGlassViewHooks {
                 drawRoundedSnapshotCutout(canvas, snap.bitmap, dstRect, scaledRadius)
             }
         } else {
-            LiquidGlassRenderer.drawTranslucentGlassTile(canvas, dstRect, scaledRadius, glassColors)
+            LiquidGlassRenderer.drawIconWindowFallbackTile(canvas, dstRect, scaledRadius, glassColors)
             canvas.drawBitmap(origBmp, 0f, 0f, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
         }
         return out
+    }
+
+    private fun tryHydrateIconDiskSnapshot(
+        view: View,
+        state: AppliedGlassState,
+        ctx: Context,
+        sig: String
+    ): CachedGlassSnapshot? {
+        if (isInsideOriginFolderMain(view)) return null
+        val diskDir = GlassSnapshotDiskCache.resolveCacheDir(ctx) ?: return null
+        val pkg = extractPackageName(view) ?: return null
+        val expW = (state.right - state.left).roundToInt().coerceAtLeast(1)
+        val expH = (state.bottom - state.top).roundToInt().coerceAtLeast(1)
+        val wallpaperId = GlassSnapshotDiskCache.readWallpaperId(ctx)
+        val key = GlassSnapshotDiskCache.buildIconCacheKey(
+            packageName = pkg,
+            isFolderClickIcon = isFolderClickIconView(view),
+            width = expW,
+            height = expH,
+            configSignature = sig,
+            wallpaperId = wallpaperId
+        )
+        val loaded = GlassSnapshotDiskCache.load(diskDir, key, expW, expH) ?: return null
+        val hydrated = CachedGlassSnapshot(
+            bitmap = loaded.bitmap,
+            configSignature = sig,
+            width = loaded.bitmap.width,
+            height = loaded.bitmap.height,
+            capturedAtMs = SystemClock.uptimeMillis(),
+            capturedWallTimeMs = loaded.capturedWallTimeMs
+        )
+        glassSnapshotCache[view] = hydrated
+        return hydrated
+    }
+
+    private fun tryHydrateFolderDiskSnapshot(
+        folderIcon: View,
+        w: Int,
+        h: Int,
+        ctx: Context,
+        sig: String
+    ): CachedGlassSnapshot? {
+        val diskDir = GlassSnapshotDiskCache.resolveCacheDir(ctx) ?: return null
+        val childPkgs = extractOriginFolderChildPackages(folderIcon)
+        if (childPkgs.isEmpty()) return null
+        val wallpaperId = GlassSnapshotDiskCache.readWallpaperId(ctx)
+        val key = GlassSnapshotDiskCache.buildFolderCacheKey(
+            childPackages = childPkgs,
+            width = w,
+            height = h,
+            configSignature = sig,
+            wallpaperId = wallpaperId
+        )
+        val loaded = GlassSnapshotDiskCache.load(diskDir, key, w, h) ?: return null
+        val hydrated = CachedGlassSnapshot(
+            bitmap = loaded.bitmap,
+            configSignature = sig,
+            width = loaded.bitmap.width,
+            height = loaded.bitmap.height,
+            capturedAtMs = SystemClock.uptimeMillis(),
+            capturedWallTimeMs = loaded.capturedWallTimeMs
+        )
+        glassSnapshotCache[folderIcon] = hydrated
+        return hydrated
     }
 
     private fun isDynamicClockView(view: View): Boolean {
@@ -2346,9 +2516,14 @@ object LiquidGlassViewHooks {
         val sig = buildGlassSignature(config, glassColors)
         val w = origBmp.width
         val h = origBmp.height
-        val snap = glassSnapshotCache[folderIcon]
-        val hasValidSnap = snap != null && !snap.bitmap.isRecycled &&
-            snap.configSignature == sig && snap.width == w && snap.height == h
+        var snap = glassSnapshotCache[folderIcon]
+        var hasValidSnap = snap != null && !snap.bitmap.isRecycled &&
+            snap.configSignature == sig && abs(snap.width - w) <= 2 && abs(snap.height - h) <= 2
+        if (!hasValidSnap) {
+            snap = tryHydrateFolderDiskSnapshot(folderIcon, w, h, ctx, sig)
+            hasValidSnap = snap != null && !snap.bitmap.isRecycled &&
+                snap.configSignature == sig && abs(snap.width - w) <= 2 && abs(snap.height - h) <= 2
+        }
 
         val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(out)
@@ -2520,26 +2695,38 @@ object LiquidGlassViewHooks {
         }
     }
 
+    private fun collectNonStaticIntFields(clazz: Class<*>): List<Field> {
+        val out = ArrayList<Field>()
+        var cur: Class<*>? = clazz
+        while (cur != null && cur != Any::class.java) {
+            for (f in cur.declaredFields) {
+                if (!Modifier.isStatic(f.modifiers) && f.type == Int::class.javaPrimitiveType) {
+                    f.isAccessible = true
+                    out.add(f)
+                }
+            }
+            if (out.size >= 4) break
+            cur = cur.superclass
+        }
+        return out
+    }
+
     private fun extractSpan(view: View): Pair<Int, Int> {
         try {
             val cellSpan = itemIconGetCellAndSpanMethod?.invoke(view)
             if (cellSpan != null) {
                 val xField = symbolsRef?.cellSpanXField ?: cellSpanFallbackXField ?: run {
-                    val intFields = cellSpan.javaClass.declaredFields.filter {
-                        !Modifier.isStatic(it.modifiers) && it.type == Int::class.javaPrimitiveType
-                    }
+                    val intFields = collectNonStaticIntFields(cellSpan.javaClass)
                     if (intFields.size >= 4) {
-                        intFields[2].apply { isAccessible = true }.also { cellSpanFallbackXField = it }
+                        intFields[2].also { cellSpanFallbackXField = it }
                     } else {
                         null
                     }
                 }
                 val yField = symbolsRef?.cellSpanYField ?: cellSpanFallbackYField ?: run {
-                    val intFields = cellSpan.javaClass.declaredFields.filter {
-                        !Modifier.isStatic(it.modifiers) && it.type == Int::class.javaPrimitiveType
-                    }
+                    val intFields = collectNonStaticIntFields(cellSpan.javaClass)
                     if (intFields.size >= 4) {
-                        intFields[3].apply { isAccessible = true }.also { cellSpanFallbackYField = it }
+                        intFields[3].also { cellSpanFallbackYField = it }
                     } else {
                         null
                     }

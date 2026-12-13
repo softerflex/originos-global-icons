@@ -48,6 +48,30 @@ class DexBytecodeScannerTest {
         assertEquals("t0.TransApiObf", symbolMap["app_trans.iface_cls"])
         assertEquals("h4.HolderObf", symbolMap["app_trans.getter_cls"])
         assertEquals("getTransApiObf", symbolMap["app_trans.getter_m"])
+
+        // IconUtilities.getViewBitmap must win over Launcher.Utilities even when Utilities comes first in DEX
+        assertEquals("f4.IconUtilsObf", symbolMap["icon_utils.cls"])
+        assertEquals("getBmpObf", symbolMap["icon_utils.bitmap_m"])
+    }
+
+    private open class BaseCellSpanStub {
+        @JvmField var a: Int = 0
+        @JvmField var b: Int = 0
+        @JvmField var c: Int = 2
+        @JvmField var d: Int = 1
+    }
+
+    private class DerivedCellSpanStub : BaseCellSpanStub()
+
+    @Test
+    fun getFieldOrNullWalksSuperclassHierarchy() {
+        val xField = LauncherSymbolResolver.getFieldOrNull(DerivedCellSpanStub::class.java, "c")
+        val yField = LauncherSymbolResolver.getFieldOrNull(DerivedCellSpanStub::class.java, "d")
+        assertNotNull(xField)
+        assertNotNull(yField)
+        val instance = DerivedCellSpanStub()
+        assertEquals(2, xField!!.getInt(instance))
+        assertEquals(1, yField!!.getInt(instance))
     }
 
     @Test
@@ -86,6 +110,8 @@ class DexBytecodeScannerTest {
         val tIntArray = builder.internType("[I")
         val tString = builder.internType("Ljava/lang/String;")
         val tObj = builder.internType("Ljava/lang/Object;")
+        val tView = builder.internType("Landroid/view/View;")
+        val tBitmap = builder.internType("Landroid/graphics/Bitmap;")
         val tIrm = builder.internType("Lcom/example/iconredrawmanager/IconRedrawManager;")
 
         val tIconCache = builder.internType("Lx9/IconCacheObf;")
@@ -94,6 +120,8 @@ class DexBytecodeScannerTest {
         val tD0 = builder.internType("Lp2/FolderMetricsObf;")
         val tCellSpan = builder.internType("Lcom/bbk/launcher2/launcherCommon/util/q;")
         val tTransApi = builder.internType("Lt0/TransApiObf;")
+        val tWrongUtils = builder.internType("Lcom/bbk/launcher2/util/z;")
+        val tIconUtils = builder.internType("Lf4/IconUtilsObf;")
 
         val sLogIconCache = builder.internString("Launcher.IconCache")
         val sClearMem = builder.internString("clearIconCacheBitmap")
@@ -104,6 +132,9 @@ class DexBytecodeScannerTest {
         val sD0Anchor = builder.internString("{folderCellCountX: ")
         val sD0ScaleAnchor = builder.internString(", pagedViewToPreviewScale: ")
         val sCellColon = builder.internString(" : ")
+        val sLogUtils = builder.internString("Launcher.Utilities")
+        val sLogIconUtils = builder.internString("Launcher.IconUtilities")
+        val sGetViewBmp = builder.internString("getViewBitmap width ")
 
         val fHolderMgr = builder.internField(tHolder, "mgrField", tIrm)
         val fD0Scale = builder.internField(tD0, "scaleField", tFloat)
@@ -116,6 +147,7 @@ class DexBytecodeScannerTest {
         val pVoidString = builder.internProto("Ljava/lang/String;", emptyList())
         val pVoidBool = builder.internProto("Z", emptyList())
         val pVoidTrans = builder.internProto("Lt0/TransApiObf;", emptyList())
+        val pViewIntIntBmp = builder.internProto("Landroid/graphics/Bitmap;", listOf(tView, tInt, tInt))
 
         val mIconCacheClearMem = builder.internMethod(tIconCache, "clearMemObf", pBoolV)
         val mIconCacheClearDb = builder.internMethod(tIconCache, "clearDbObf", pVoidV)
@@ -124,6 +156,8 @@ class DexBytecodeScannerTest {
         val mD0ToString = builder.internMethod(tD0, "toString", pVoidString)
         val mCellSpanToString = builder.internMethod(tCellSpan, "toString", pVoidString)
         val mTransIsRunning = builder.internMethod(tTransApi, "isAppOpenOrCloseAnimationRunning", pVoidBool)
+        val mWrongGetBmp = builder.internMethod(tWrongUtils, "a2", pViewIntIntBmp)
+        val mIconGetBmp = builder.internMethod(tIconUtils, "getBmpObf", pViewIntIntBmp)
 
         fun constStringInsn(strKey: String, strIdOf: (String) -> Int): ShortArray {
             val strIdx = strIdOf(strKey)
@@ -172,6 +206,20 @@ class DexBytecodeScannerTest {
                 fSpanX.toShort(),
                 0x0052.toShort(),
                 fSpanY.toShort(),
+                0x000e.toShort()
+            )
+        }
+        val cWrongGetBmp: (StringIdLookup) -> ByteArray = { s ->
+            buildCodeItem(
+                *constStringInsn(sLogUtils, s),
+                *constStringInsn(sGetViewBmp, s),
+                0x000e.toShort()
+            )
+        }
+        val cIconGetBmp: (StringIdLookup) -> ByteArray = { s ->
+            buildCodeItem(
+                *constStringInsn(sLogIconUtils, s),
+                *constStringInsn(sGetViewBmp, s),
                 0x000e.toShort()
             )
         }
@@ -226,9 +274,24 @@ class DexBytecodeScannerTest {
                 MiniMethodDef(mTransIsRunning, 0x0401, null)
             )
         )
+        // Intentionally add Launcher.Utilities BEFORE Launcher.IconUtilities to match real DEX order
+        builder.addClass(
+            classTypeIdx = tWrongUtils,
+            superTypeIdx = tObj,
+            directMethods = listOf(
+                MiniMethodDef(mWrongGetBmp, 0x0009, cWrongGetBmp)
+            )
+        )
+        builder.addClass(
+            classTypeIdx = tIconUtils,
+            superTypeIdx = tObj,
+            directMethods = listOf(
+                MiniMethodDef(mIconGetBmp, 0x0009, cIconGetBmp)
+            )
+        )
 
-        // Prevent unused warning on tVoid / tInt / tString IDs
-        check(tVoid >= 0 && tInt >= 0 && tString >= 0)
+        // Prevent unused warning on tVoid / tInt / tString / tBitmap IDs
+        check(tVoid >= 0 && tInt >= 0 && tString >= 0 && tBitmap >= 0)
         return builder.build()
     }
 

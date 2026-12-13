@@ -5,6 +5,30 @@ All notable changes to this project are documented in this file.
 
 ---
 
+## [2026-12-13] — Исправление анимации выхода из папок и холодного кэша LiquidGlass / Folder Exit & Cold-Cache LiquidGlass Fix (v1.1.1)
+
+### 🇷🇺 Русский
+- **Добавлено:**
+  - Дисковый LRU-кэш живых GPU-снимков `PixelCopy` (`GlassSnapshotDiskCache`) внутри кэша лаунчера (с привязкой к режиму, оттенку и ID обоев) и автоматический повтор захвата после завершения анимации выхода из приложения — теперь даже если Android выгрузил лаунчер из памяти за время долгого пребывания в Telegram/TikTok, самый первый кадр свайпа домой сразу использует настоящий снимок аппаратного **LiquidGlass**.
+  - Регрессионные unit-тесты выбора `Launcher.IconUtilities`, поиска унаследованных полей `CellAndSpan` и дискового кэша снимков (`DexBytecodeScannerTest`, `GlassSnapshotDiskCacheTest`, всего 72 теста в 11 наборах).
+- **Исправлено:**
+  - Исправлен баг резолвера символов (`LauncherSymbolResolver`, схема кэша обновлена до `v3`), из-за которого `getViewBitmap` ошибочно привязывался к `Launcher.Utilities` вместо `Launcher.IconUtilities`, ломая отрисовку рамок **LiquidGlass** при выходе из приложений обратно в папку (`OriginFolderIcon`) с резким «выпрыгиванием» рамок в конце анимации.
+  - Исправлен визуальный артефакт с горизонтальными белыми полосами при холодном кэше `IconWindow` после перезапуска лаунчера (`drawIconWindowFallbackTile` теперь полностью непрозрачен с мягкой кромкой, не позволяя `IconControllerUtils.createClampedBitmap2` растягивать белый блик поверх полупрозрачной иконки).
+  - Исправлена рассинхронизация альфы `VivoAsyncAnimBoost` в `setAsyncViewAlpha` — добавлен безусловный вызов `setViewAlpha` и сброс `clearAlphaDirty` при восстановлении видимости иконки на главном потоке.
+  - Исправлен поиск полей `CellAndSpan` (`getFieldOrNull` и `extractSpan`) с обходом суперклассов для корректной работы растянутых иконок (`2×1`, `1×2`, `2×2`).
+
+### 🇬🇧 English
+- **Added:**
+  - Disk-backed LRU cache for live hardware GPU `PixelCopy` snapshots (`GlassSnapshotDiskCache`) stored in Launcher's cache directory (keyed by icon/folder identity, config signature, and system wallpaper ID), plus bounded post-transition retry for idle capture — ensuring seamless native **LiquidGlass** on the very first swipe-home frame even if LMK restarted Launcher during a prolonged Telegram/TikTok session.
+  - Regression unit tests covering `Launcher.IconUtilities` disambiguation, superclass field lookup, and disk snapshot cache round-trip/pruning (`DexBytecodeScannerTest`, `GlassSnapshotDiskCacheTest`, 72 tests across 11 suites).
+- **Fixed:**
+  - Fixed `LauncherSymbolResolver` (cache schema bumped to `v3`) matching `Launcher.Utilities` instead of `Launcher.IconUtilities` for `getViewBitmap`, which prevented `OriginFolderIcon` window compositing and caused all folder icons to lose their **LiquidGlass** frames during app-exit animations before popping back at the end.
+  - Fixed cold-cache `IconWindow` horizontal white-band artifacts after Launcher restarts by making `drawIconWindowFallbackTile` fully opaque with a restrained rim so `IconControllerUtils.createClampedBitmap2` can never smear bright borders over a semi-transparent tile.
+  - Fixed `VivoAsyncAnimBoost` async alpha desync in `setAsyncViewAlpha` by invoking `setViewAlpha` directly and calling `clearAlphaDirty` on the main thread when restoring full icon visibility.
+  - Fixed `CellAndSpan` field lookup (`getFieldOrNull` / `extractSpan`) to traverse superclasses for stretched multi-cell icons (`2×1`, `1×2`, `2×2`).
+
+---
+
 ## [2026-12-11] — Универсальная совместимость OriginOS 7 / Universal OriginOS 7 Support (v1.1.0)
 
 ### 🇷🇺 Русский
